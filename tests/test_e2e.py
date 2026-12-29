@@ -71,6 +71,7 @@ def make_env(tmp: Path, base_url: str, port: int) -> dict:
             "GEMINIDOCK_STATE_DIR": str(tmp / "state"),
             "GEMINIDOCK_PROFILE_DIR": str(tmp / "profile"),
             "GEMINIDOCK_HEADFUL": "0",
+            "GEMINIDOCK_BACKEND": "web",  # mock 套件只测网页后端，避免本机装了 Gemini 桌面应用后 auto 走 native
             "PYTHONIOENCODING": "utf-8",
         }
     )
@@ -261,6 +262,27 @@ def main() -> int:
             check("后台运行期间 status 立即响应", ("正在运行的任务" in st7 or "最近任务记录" in st7) and "任务记录" in st7, str(r7)[:200])
         proc.stdin.close()
         proc.wait(timeout=20)
+
+        # ---------- 10. 原生后端文本解析单元测试（不需要 Gemini 应用） ----------
+        print("\n[10] 原生后端文本解析")
+        sys.path.insert(0, str(ROOT))
+        try:
+            import gd_native as gn
+            sample = (
+                "与 Gemini 对话\n你说 请只回复：PONG\n复制提示\n修改\nGemini 说\nPONG\nPython\n下载代码\n复制代码\n"
+                "print(\"ok\")\n\ufffc\n答得好\n答得不好\n重做\n复制\n显示更多选项\n\ufffc\n上传和工具\n共享屏幕\n问问 Gemini\n"
+            )
+            ans = gn.extract_last_answer(sample)
+            check("提取到回答正文", ans.startswith("PONG"), ans)
+            check("去掉了代码块工具栏噪声", "下载代码" not in ans and "复制代码" not in ans and "Python" not in ans, ans)
+            check("去掉了页脚噪声", "答得好" not in ans and "上传和工具" not in ans and "\ufffc" not in ans, ans)
+            # followup 场景：取最后一条回答而不是上一条
+            sample2 = sample + "\n你说 再问一次\nGemini 说\nSECOND_ANSWER\n\ufffc\n答得好\n答得不好\n复制\n"
+            check("多轮对话取最后一条回答", gn.extract_last_answer(sample2) == "SECOND_ANSWER", gn.extract_last_answer(sample2))
+            check("无回答时返回空串", gn.extract_last_answer("Google Gemini\n需要我为你做些什么？") == "")
+            check("已连接文件夹解析函数可调用", isinstance(gn.connected_folders_info(), dict))
+        except Exception as exc:
+            check("原生后端模块可导入", False, f"{type(exc).__name__}: {exc}")
 
         print("\n================ 汇总 ================")
         if FAILURES:

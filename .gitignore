@@ -6,3 +6,8 @@ _live*/
 test_out.txt
 _final_test.txt
 *.log
+_probe_*/
+_probe_*
+_exp_*.py
+_exp_*.txt
+_native_io.py

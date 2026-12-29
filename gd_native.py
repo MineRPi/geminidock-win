@@ -1,0 +1,754 @@
+"""gd_native.py — 驱动官方 Windows 版 Gemini 桌面应用（Electron，Gemini.exe）的 UIA 后端。
+
+原理：Windows UI Automation（UIA，对应 macOS 的 AXUIElement）。
+  · 读取：Document 的 TextPattern 取整页文本；枚举 Button/Hyperlink 识别“发送 / 停止回答 / 发起新对话”。
+  · 输入：实测 Chromium 对 contenteditable 的 UIA ValuePattern.SetValue 异步且不可靠，
+    因此采用「窗口短暂前置 → 聚焦输入框 → SendInput Unicode 键入 → Enter 发送 → 恢复原前台窗口/最小化状态」。
+  · 应用原因：Gemini.exe 启动时主动拒绝 remote-debugging-port / inspect / no-sandbox 等调试开关
+    （见 app.asar src/main.js 的开关黑名单），所以 Electron 的 CDP 不可用，UIA 是唯一正路。
+
+依赖：comtypes（纯 Python 包）。缺失时自动 pip install --target <状态目录>/pylibs，不污染全局环境。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from gd_web import ConvNotFound, NotLoggedIn, PageNotReady, ReplyTimeout, SendFailed, WebError
+
+if os.name == "nt":
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+else:  # 仅 Windows 可用
+    _user32 = None
+
+ULONG_PTR = ctypes.c_size_t
+
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_RETURN = 0x0D
+VK_CONTROL = 0x11
+VK_SHIFT = 0x10
+VK_MENU = 0x12
+VK_A = 0x41
+VK_DELETE = 0x2E
+SW_RESTORE = 9
+SW_MINIMIZE = 6
+
+
+# --------------------------------------------------------------------------- #
+# Win32 SendInput 封装
+# --------------------------------------------------------------------------- #
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD), ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wt.DWORD), ("u", _INPUTUNION)]
+
+
+def _key(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
+    return _INPUT(type=1, u=_INPUTUNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)))
+
+
+def _send_inputs(inputs: list[_INPUT]) -> int:
+    if not inputs:
+        return 0
+    arr = (_INPUT * len(inputs))(*inputs)
+    return int(_user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT)))
+
+
+def _tap(vk: int, scan: int = 0) -> None:
+    _send_inputs([_key(vk, scan), _key(vk, scan, KEYEVENTF_KEYUP)])
+
+
+def _ctrl_key(vk: int) -> None:
+    _send_inputs([_key(VK_CONTROL), _key(vk), _key(vk, 0, KEYEVENTF_KEYUP), _key(VK_CONTROL, 0, KEYEVENTF_KEYUP)])
+
+
+def _shift_enter() -> None:
+    _send_inputs([_key(VK_SHIFT), _key(VK_RETURN, 0x1C), _key(VK_RETURN, 0x1C, KEYEVENTF_KEYUP), _key(VK_SHIFT, 0, KEYEVENTF_KEYUP)])
+
+
+def _type_text(text: str, guard=None) -> bool:
+    """逐字符 Unicode 注入。'\n' → Shift+Enter（不触发发送）；guard() 返回 False 时中止。"""
+    batch: list[_INPUT] = []
+    for ch in text:
+        if ch == "\r":
+            continue
+        if guard is not None and not guard():
+            return False
+        if ch == "\n":
+            if batch:
+                _send_inputs(batch)
+                batch = []
+            _shift_enter()
+            continue
+        if ch == "\t":
+            ch = " "
+        code = ord(ch)
+        if code == 0:
+            continue
+        batch.append(_key(0, code, KEYEVENTF_UNICODE))
+        batch.append(_key(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        if len(batch) >= 96:
+            _send_inputs(batch)
+            batch = []
+    if batch:
+        _send_inputs(batch)
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# comtypes / UIA 加载（含缺失时自动安装到状态目录）
+# --------------------------------------------------------------------------- #
+
+
+def _state_dir() -> Path:
+    if os.environ.get("GEMINIDOCK_STATE_DIR"):
+        return Path(os.environ["GEMINIDOCK_STATE_DIR"])
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "GeminiDock-Win"
+    return Path.home() / ".local" / "share" / "geminidock-win"
+
+
+_UIA_CACHE: dict = {}
+
+
+def _load_uia(log=None):
+    """返回 (uia_object, UIA_module)。首次调用会加载（必要时安装）comtypes 并创建 IUIAutomation。"""
+    if _UIA_CACHE.get("uia") is not None:
+        return _UIA_CACHE["uia"], _UIA_CACHE["mod"]
+    if os.name != "nt":
+        raise PageNotReady("原生 Gemini 应用后端仅支持 Windows")
+    import importlib
+
+    def _try_import():
+        import comtypes  # noqa: F401
+        import comtypes.client  # noqa: F401
+
+        return comtypes
+
+    try:
+        _try_import()
+    except ImportError:
+        libdir = _state_dir() / "pylibs"
+        if libdir.is_dir() and str(libdir) not in sys.path:
+            sys.path.insert(0, str(libdir))
+            importlib.invalidate_caches()
+        try:
+            _try_import()
+        except ImportError:
+            if log:
+                log("首次使用原生后端：安装依赖 comtypes 到状态目录 …")
+            libdir.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "--target", str(libdir), "comtypes"],
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+            if proc.returncode != 0:
+                raise PageNotReady("原生后端需要 comtypes，自动安装失败：" + (proc.stderr or proc.stdout or "").strip()[-300:])
+            if str(libdir) not in sys.path:
+                sys.path.insert(0, str(libdir))
+            # pip 刚写入目录，必须清掉 importlib 的目录缓存，否则仍报找不到模块
+            importlib.invalidate_caches()
+            try:
+                _try_import()
+            except ImportError as exc:
+                raise PageNotReady(f"comtypes 已安装到 {libdir} 但仍无法导入：{exc}") from exc
+
+    import comtypes
+    import comtypes.client
+
+    import comtypes
+    import comtypes.client
+
+    comtypes.client.GetModule("UIAutomationCore.dll")
+    from comtypes.gen import UIAutomationClient as UIA  # type: ignore
+
+    uia = comtypes.client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=UIA.IUIAutomation)
+    _UIA_CACHE["uia"] = uia
+    _UIA_CACHE["mod"] = UIA
+    return uia, UIA
+
+
+# --------------------------------------------------------------------------- #
+# 应用定位 / 启动 / 配置读取
+# --------------------------------------------------------------------------- #
+
+
+def app_root() -> Path | None:
+    base = os.environ.get("LOCALAPPDATA") or ""
+    if not base:
+        return None
+    root = Path(base) / "Google" / "Gemini"
+    return root if root.is_dir() else None
+
+
+def app_exe() -> Path | None:
+    root = app_root()
+    if not root:
+        return None
+    cands = []
+    for d in root.iterdir():
+        if d.is_dir() and d.name.startswith("app-"):
+            p = d / "Gemini.exe"
+            if p.is_file():
+                cands.append(p)
+    if cands:
+        return sorted(cands, key=lambda p: p.parent.name)[-1]
+    return None
+
+
+def app_version() -> str:
+    exe = app_exe()
+    return exe.parent.name[len("app-"):] if exe else ""
+
+
+def _app_pids() -> set[int]:
+    """列出 Gemini.exe 进程 PID（不依赖第三方库）。"""
+    pids: set[int] = set()
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Gemini.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="mbcs" if os.name == "nt" else "utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+        for line in out.splitlines():
+            parts = [p.strip().strip('"') for p in line.split('","')]
+            if len(parts) >= 2 and parts[1].strip().isdigit():
+                pids.add(int(parts[1]))
+    except Exception:
+        pass
+    return pids
+
+
+_WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+
+
+def find_main_window() -> int | None:
+    """找到 Gemini 应用主窗口 HWND（Chrome_WidgetWin_1，标题 Gemini，属于 Gemini.exe 进程）。"""
+    if _user32 is None:
+        return None
+    pids = _app_pids()
+    if not pids:
+        return None
+    found: list[int] = []
+
+    def _cb(hwnd, _lp):
+        try:
+            pid = wt.DWORD()
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids:
+                cls = ctypes.create_unicode_buffer(64)
+                _user32.GetClassNameW(hwnd, cls, 64)
+                title = ctypes.create_unicode_buffer(128)
+                _user32.GetWindowTextW(hwnd, title, 128)
+                if cls.value == "Chrome_WidgetWin_1" and title.value == "Gemini":
+                    found.append(hwnd)
+        except Exception:
+            pass
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+    return found[0] if found else None
+
+
+def native_installed() -> bool:
+    return app_exe() is not None
+
+
+def native_available() -> bool:
+    """auto 模式下是否优先走原生应用：已安装应用且 comtypes 可导入（或缺省包可装）。"""
+    if not native_installed():
+        return False
+    if os.environ.get("GEMINIDOCK_NATIVE_DISABLE") == "1":
+        return False
+    return True
+
+
+def connected_folders_info() -> dict:
+    """读取应用自己的「已连接文件夹」注册表（只读展示用）。"""
+    base = os.environ.get("LOCALAPPDATA") or ""
+    p = Path(base) / "Gemini" / "connected_folders.json"
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out = {"accounts": []}
+    for _hash, acc in (data.get("accounts") or {}).items():
+        out["accounts"].append(
+            {
+                "alias": acc.get("userAlias", ""),
+                "mounted": acc.get("mounted") or [],
+                "chats": list((acc.get("byChat") or {}).keys()),
+            }
+        )
+    return out
+
+
+def account_alias() -> str:
+    base = os.environ.get("LOCALAPPDATA") or ""
+    p = Path(base) / "Google" / "Gemini" / "Config" / "account_config"
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace").strip().strip('"')
+        lines = [ln.strip() for ln in txt.replace("\\n", "\n").splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+    except OSError:
+        return ""
+
+
+# --------------------------------------------------------------------------- #
+# 回复文本提取
+# --------------------------------------------------------------------------- #
+
+_NOISE_MARKERS = [
+    "\n\ufffc\n",
+    "\n答得好\n",
+    "\n答得不好\n",
+    "\n重做\n",
+    "\n复制\n",
+    "\n显示更多选项",
+    "\n上传和工具\n",
+    "\n共享屏幕\n",
+    "\n语音输入",
+    "\n打开模式选择器",
+    "\n问问 Gemini\n",
+    "\n你想研究什么？\n",
+    "\n需要我为你做些什么",
+    "\n开启临时对话",
+    "\nGemini 是一款 AI 工具",
+]
+
+
+def extract_last_answer(doc_text: str) -> str:
+    """从整页 UIA 文本里截出最后一条「Gemini 说」之后的回答正文。"""
+    marker = "\nGemini 说\n"
+    i = doc_text.rfind(marker)
+    if i >= 0:
+        start = i + len(marker)
+    else:
+        i = doc_text.rfind("Gemini 说\n")
+        if i < 0:
+            return ""
+        start = i + len("Gemini 说\n")
+    rest = doc_text[start:]
+    cut = len(rest)
+    for mk in _NOISE_MARKERS:
+        j = rest.find(mk)
+        if 0 <= j < cut:
+            cut = j
+    ans = rest[:cut].strip()
+    # 去掉嵌入对象占位符（引用角标/图片等）
+    ans = ans.replace("\ufffc", "").strip()
+    return _strip_code_toolbar_noise(ans)
+
+
+_LANG_LABEL_RE = None
+
+
+def _strip_code_toolbar_noise(ans: str) -> str:
+    """去掉代码块工具栏在 UIA 文本里留下的行：'Python' / '下载代码' / '复制代码'。"""
+    import re
+
+    lines = ans.splitlines()
+    out: list[str] = []
+    for ln in lines:
+        t = ln.strip()
+        if t in ("下载代码", "复制代码", "展开代码", "收起代码", "折叠代码"):
+            # 仅在「下载代码」前一行是语言标签（如 Python / JSON）时一并去掉，避免误删正文里的单词行
+            if t == "下载代码" and out and re.fullmatch(r"[A-Za-z][A-Za-z0-9+#.\-]{0,19}", out[-1].strip()):
+                out.pop()
+            continue
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+class NativeGemini:
+    def __init__(self, log=None):
+        self.log = log or (lambda *_: None)
+        if os.name != "nt":
+            raise PageNotReady("原生 Gemini 应用后端仅支持 Windows")
+        self.uia = None
+        self.UIA = None
+        self.win = None
+        self.hwnd: int = 0
+        self.pid: int = 0
+
+    # ---------------------------- 连接 / 启动 ---------------------------- #
+
+    def connect(self, launch: bool = True, timeout: float = 45.0) -> "NativeGemini":
+        self.uia, self.UIA = _load_uia(log=self.log)
+        hwnd = find_main_window()
+        launched = False
+        if not hwnd:
+            if not launch:
+                raise PageNotReady("Gemini 桌面应用未运行")
+            exe = app_exe()
+            if not exe:
+                raise PageNotReady("未安装 Gemini Windows 桌面应用（未找到 %LOCALAPPDATA%\\Google\\Gemini\\app-*\\Gemini.exe）")
+            self.log(f"启动 Gemini 应用：{exe}")
+            kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen([str(exe)], **kwargs)
+            launched = True
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                hwnd = find_main_window()
+                if hwnd:
+                    break
+                time.sleep(0.5)
+            if not hwnd:
+                raise PageNotReady(f"等待 Gemini 应用窗口超时（{timeout:.0f}s）")
+        self.hwnd = int(hwnd)
+        try:
+            self.win = self.uia.ElementFromHandle(hwnd)
+            self.pid = int(self.win.CurrentProcessId)
+        except Exception as exc:
+            raise PageNotReady(f"无法附着 Gemini 应用窗口：{exc}") from exc
+
+        # 等待 Chromium 把网页无障碍树暴露给 UIA（首次附着可能要几秒）
+        deadline = time.monotonic() + (25.0 if launched else min(max(3.0, timeout), 10.0))
+        while time.monotonic() < deadline:
+            try:
+                if self._edit() is not None:
+                    return self
+                self._doc()
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if launched:
+            pass
+        doc = self._doc_text()[1]
+        if "登录" in doc or "Sign in" in doc:
+            raise NotLoggedIn("Gemini 桌面应用未登录，请先打开应用登录 Google 账号")
+        raise PageNotReady("Gemini 应用窗口已找到，但未等到输入框（应用可能仍在加载或停留在登录页）")
+
+    # ---------------------------- 低层查询 ---------------------------- #
+
+    def _find_all(self, type_id: int):
+        arr = self.win.FindAll(self.UIA.TreeScope_Descendants, self.uia.CreatePropertyCondition(self.UIA.UIA_ControlTypePropertyId, type_id))
+        return [arr.GetElement(i) for i in range(arr.Length)]
+
+    def _edit(self):
+        try:
+            els = self._find_all(50004)  # Edit
+            for e in els:
+                cl = e.CurrentClassName or ""
+                if "ql-editor" in cl or (e.CurrentName or "").startswith("为 Gemini 输入提示"):
+                    return e
+            return els[0] if els else None
+        except Exception:
+            return None
+
+    def _buttons(self) -> list[tuple[str, object]]:
+        out = []
+        try:
+            for e in self._find_all(50000):  # Button
+                out.append(((e.CurrentName or "").strip(), e))
+        except Exception:
+            pass
+        return out
+
+    def _links(self) -> list[tuple[str, object]]:
+        out = []
+        try:
+            for e in self._find_all(50005):  # Hyperlink
+                out.append(((e.CurrentName or "").strip(), e))
+        except Exception:
+            pass
+        return out
+
+    def _doc(self):
+        try:
+            docs = self._find_all(50030)  # Document
+            for d in docs:
+                if (d.CurrentAutomationId or "") == "RootWebArea":
+                    return d
+        except Exception:
+            pass
+        return None
+
+    def _doc_text(self) -> tuple[str, str]:
+        d = self._doc()
+        if d is None:
+            return "", ""
+        try:
+            tp = d.GetCurrentPattern(10014).QueryInterface(self.UIA.IUIAutomationTextPattern)
+            return (d.CurrentName or ""), (tp.DocumentRange.GetText(-1) or "")
+        except Exception:
+            return "", ""
+
+    def _value(self) -> tuple[str, bool]:
+        """返回 (输入框当前文本, 是否空)。读不到时返回 ("", False)。"""
+        e = self._edit()
+        if e is None:
+            return "", False
+        try:
+            vp = e.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+            val = vp.CurrentValue or ""
+            blank = "ql-blank" in (e.CurrentClassName or "")
+            # 空输入框的 Value 是占位提示
+            if val.strip() in ("问问 Gemini", "你想研究什么？", "输入提示"):
+                blank = True
+            return val, blank
+        except Exception:
+            return "", False
+
+    def _is_iconic(self) -> bool:
+        return bool(_user32.IsIconic(self.hwnd))
+
+    # ---------------------------- 状态快照 ---------------------------- #
+
+    def snapshot(self) -> dict:
+        title, txt = self._doc_text()
+        val, blank = self._value()
+        btns = [n for n, _ in self._buttons()]
+        stop = [n for n in btns if n.startswith(("停止", "Stop"))]
+        send = [n for n in btns if n.startswith("发送") or n.lower().startswith("send")]
+        return {
+            "title": title,
+            "doc_len": len(txt),
+            "doc": txt,
+            "blank": blank,
+            "composer": val,
+            "stop": bool(stop),
+            "send_btn": bool(send),
+            "has_reply": "\nGemini 说\n" in txt or txt.endswith("Gemini 说"),
+        }
+
+    def _invoke(self, element) -> bool:
+        try:
+            element.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+            return True
+        except Exception:
+            return False
+
+    def _find_new_chat_element(self):
+        for name, e in self._links():
+            if name == "发起新对话":
+                return e
+        for name, e in self._buttons():
+            if name in ("发起新对话", "新对话", "开启新对话"):
+                return e
+        return None
+
+    # ---------------------------- 会话操作 ---------------------------- #
+
+    def wait_idle(self, timeout: float = 30.0) -> None:
+        """若应用正在生成别的回答，最多等 timeout 秒。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.snapshot()["stop"]:
+                return
+            time.sleep(0.8)
+        raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发（未打断现有生成）")
+
+    def new_chat(self, timeout: float = 30.0) -> None:
+        self.wait_idle(timeout=timeout)
+        val, blank = self._value()
+        if not blank and val.strip():
+            raise PageNotReady("Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）")
+        el = self._find_new_chat_element()
+        if el is None:
+            raise PageNotReady("找不到「发起新对话」入口（应用界面可能已更新）")
+        for attempt in range(3):
+            before = self.snapshot()
+            if attempt == 0:
+                self._invoke(el)
+            else:
+                # 重试时重新找控件（界面可能已刷新）
+                el2 = self._find_new_chat_element()
+                if el2 is not None:
+                    self._invoke(el2)
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                st = self.snapshot()
+                if (not st["stop"]) and st["blank"] and (not st["has_reply"]) and st["doc_len"] < 4000:
+                    return
+                if st["doc_len"] != before["doc_len"] and st["doc_len"] < 4000 and st["blank"] and not st["has_reply"]:
+                    return
+                time.sleep(0.5)
+        raise PageNotReady("切换到新对话超时（界面可能不再是经典 Angular 版）")
+
+    def verify_fingerprint(self, fingerprint: str, timeout: float = 15.0) -> None:
+        """校验应用当前展示的对话是否包含该指纹（用于 app-<task_id> 续聊）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _title, txt = self._doc_text()
+            if fingerprint in txt and "\nGemini 说\n" in txt:
+                self.wait_idle(timeout=max(5.0, timeout))
+                return
+            time.sleep(0.6)
+        raise ConvNotFound(f"Gemini 应用当前对话里找不到标记「{fingerprint}」，可能已切到别的对话；请重新 dispatch 派发。")
+
+    # ---------------------------- 输入与发送 ---------------------------- #
+
+    def _focus_window(self) -> bool:
+        """把应用窗口提到前台（必要时从最小化恢复）。成功返回 True。"""
+        try:
+            if _user32.IsIconic(self.hwnd):
+                _user32.ShowWindow(self.hwnd, SW_RESTORE)
+            fg = _user32.GetForegroundWindow()
+            if fg == self.hwnd:
+                return True
+            fg_tid = _user32.GetWindowThreadProcessId(fg, None)
+            cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+            if fg_tid:
+                _user32.AttachThreadInput(cur_tid, fg_tid, True)
+            _user32.BringWindowToTop(self.hwnd)
+            ok = bool(_user32.SetForegroundWindow(self.hwnd))
+            if fg_tid:
+                _user32.AttachThreadInput(cur_tid, fg_tid, False)
+            if not ok or _user32.GetForegroundWindow() != self.hwnd:
+                # 发送 ALT 轻敲以解除前台锁
+                _tap(VK_MENU)
+                _user32.SetForegroundWindow(self.hwnd)
+            time.sleep(0.25)
+            return _user32.GetForegroundWindow() == self.hwnd
+        except Exception:
+            return False
+
+    def _restore_focus(self, prev_fg: int, was_iconic: bool) -> None:
+        try:
+            if was_iconic:
+                _user32.ShowWindow(self.hwnd, SW_MINIMIZE)
+            if prev_fg and prev_fg != self.hwnd:
+                _user32.SetForegroundWindow(prev_fg)
+        except Exception:
+            pass
+
+    def _type_prompt(self, prompt: str) -> bool:
+        """清空输入框并键入提示词，校验“发送”按钮出现。"""
+        edit = self._edit()
+        if edit is None:
+            return False
+        try:
+            edit.SetFocus()
+        except Exception:
+            pass
+        time.sleep(0.15)
+        _ctrl_key(VK_A)
+        _tap(VK_DELETE)
+        time.sleep(0.1)
+        ok = _type_text(prompt, guard=lambda: _user32.GetForegroundWindow() == self.hwnd or (time.sleep(0.05) or False))
+        if not ok:
+            return False
+        # 校验：发送按钮出现 + 输入框非空（UIA 回读有延迟，轮询等待）
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            st = self.snapshot()
+            if st["send_btn"] and (not st["blank"] or "PONG" in st["composer"]):
+                return True
+            time.sleep(0.3)
+        return self.snapshot()["send_btn"]
+
+    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None) -> dict:
+        say = log or self.log
+        st = self.snapshot()
+        if st["stop"]:
+            raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发")
+        if not st["blank"] and st["composer"].strip():
+            raise PageNotReady("Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）")
+
+        prev_fg = int(_user32.GetForegroundWindow())
+        was_iconic = self._is_iconic()
+        sent_started = False
+        try:
+            for attempt in range(2):
+                if not self._focus_window():
+                    raise SendFailed("无法把 Gemini 应用窗口切到前台以键入提示词（可能被系统前台锁拦截）")
+                say(f"键入提示词（{len(prompt)} 字符）…" if attempt == 0 else "键入校验未通过，重新键入…")
+                if not self._type_prompt(prompt):
+                    continue
+                # 发送前确认焦点仍在应用窗口
+                if _user32.GetForegroundWindow() != self.hwnd:
+                    self._focus_window()
+                pre = self.snapshot()
+                _tap(VK_RETURN, 0x1C)
+                probe_end = time.monotonic() + 8.0
+                while time.monotonic() < probe_end:
+                    cur = self.snapshot()
+                    if cur["stop"] or (cur["doc_len"] != pre["doc_len"]) or cur["blank"]:
+                        sent_started = True
+                        break
+                    time.sleep(0.25)
+                if sent_started:
+                    break
+        finally:
+            self._restore_focus(prev_fg, was_iconic)
+
+        if not sent_started:
+            raise SendFailed("按回车发送后应用没有进入生成状态（可能焦点被抢占或界面已变化）")
+
+        if on_sent is not None:
+            try:
+                on_sent(self.snapshot())
+            except Exception:
+                pass
+        say("已发送，等待回答生成…")
+
+        sent_at = time.monotonic()
+        deadline = sent_at + timeout_sec
+        last_sig = ""
+        last_change = time.monotonic()
+        max_len = 0
+        while time.monotonic() < deadline:
+            cur = self.snapshot()
+            if cur["stop"]:
+                sig = f"{cur['doc_len']}:stop"
+                if sig != last_sig:
+                    last_sig = sig
+                    last_change = time.monotonic()
+                if cur["doc_len"] > max_len:
+                    max_len = cur["doc_len"]
+                    say(f"  生成中… 页面文本 {max_len} 字符")
+                time.sleep(poll_sec)
+                continue
+            sig = f"{cur['doc_len']}"
+            if sig != last_sig:
+                last_sig = sig
+                last_change = time.monotonic()
+                if cur["doc_len"] > max_len:
+                    max_len = cur["doc_len"]
+                time.sleep(poll_sec)
+                continue
+            elapsed = time.monotonic() - sent_at
+            if elapsed >= 2.2 and cur["has_reply"] and (time.monotonic() - last_change) >= stable_sec:
+                answer = extract_last_answer(cur["doc"])
+                if answer:
+                    return {"text": answer.strip() + "\n", "conv_id": "", "title": cur["title"], "ui": "native"}
+                # 可能有 "Gemini 说" 但还在收尾，继续等
+            time.sleep(poll_sec)
+
+        try:
+            partial = extract_last_answer(self.snapshot()["doc"])
+        except Exception:
+            partial = ""
+        raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)

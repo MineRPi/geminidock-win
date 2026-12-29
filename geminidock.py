@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.2.0-win"
+VERSION = "0.3.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -322,6 +322,135 @@ def split_attachments(raw: list[str] | None) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
+_BACKEND_ALIASES = {
+    "web": "web", "chrome": "web", "browser": "web",
+    "native": "native", "app": "native", "exe": "native", "desktop": "native", "gemini": "native",
+}
+
+
+def requested_backend(raw) -> str:
+    val = (raw or os.environ.get("GEMINIDOCK_BACKEND") or "auto").strip().lower()
+    if val in ("", "auto"):
+        return "auto"
+    if val in _BACKEND_ALIASES:
+        return _BACKEND_ALIASES[val]
+    eprint(f"警告：未知后端 {raw!r}，按 auto 处理（可选 native / web）")
+    return "auto"
+
+
+def resolve_backend(raw) -> str:
+    """auto：装了 Gemini Windows 应用就优先走原生应用（Gemini.exe / UIA），否则走网页版。"""
+    req = requested_backend(raw)
+    if req != "auto":
+        return req
+    try:
+        from gd_native import native_available
+
+        if native_available():
+            return "native"
+    except Exception:
+        pass
+    return "web"
+
+
+def _run_web(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line) -> dict:
+    from gd_web import WebError
+
+    log_line(f"[{task_id}] 连接 Gemini 网页（{'无头' if HEADLESS else '有头'}模式，端口 {DEBUG_PORT}）…")
+    try:
+        cdp, web, _ = open_web(f"{BASE_URL}/")
+    except Exception as exc:
+        raise WebError(f"浏览器不可用：{exc}") from exc
+    try:
+        if conv_id and conv_id.startswith("local-"):
+            origin_tid = conv_id[len("local-"):]
+            log_line(f"[{task_id}] 沿用当前标签页上的对话（本机会话 {conv_id}），校验身份…")
+            web.open_existing_conversation(f"任务 ID：{origin_tid}", timeout=min(30.0, timeout_sec))
+        elif conv_id:
+            log_line(f"[{task_id}] 打开已有对话 {conv_id} 并等待历史加载…")
+            web.open_conversation(BASE_URL, conv_id, timeout=min(45.0, timeout_sec))
+        else:
+            log_line(f"[{task_id}] 新建对话…")
+            web.open_new_chat(BASE_URL, timeout=min(45.0, timeout_sec))
+        update(status="running", running_at=time.time())
+
+        def on_sent(st: dict) -> None:
+            cid = st.get("convId") or st.get("conv_id") or ""
+            if cid:
+                update(conv_id=cid)
+            log_line(f"[{task_id}] 提示词已送达" + (f"（conv_id={cid}）" if cid else ""))
+
+        try:
+            probe = web.state()
+            if probe.get("guest"):
+                log_line(f"[{task_id}] 提示：当前 Gemini 为访客模式（未登录）；对话只保留在这个标签页，重启或新建对话后无法找回。")
+        except Exception:
+            pass
+        return web.ask(
+            prompt,
+            attach=attach,
+            model=(args.model or "").strip(),
+            timeout_sec=timeout_sec,
+            stable_sec=1.6,
+            poll_sec=float(args.poll or DEFAULT_POLL_SEC),
+            on_sent=on_sent,
+            log=lambda m: log_line(f"[{task_id}] {m}"),
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            cdp.close()
+
+
+def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line) -> dict:
+    from gd_native import NativeGemini
+    from gd_web import ConvNotFound, WebError
+
+    if attach:
+        log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --attach，附件未上传（任务书内容仍已内联发送）")
+    if (args.model or "").strip():
+        log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --model，沿用应用内当前模型")
+
+    log_line(f"[{task_id}] 连接 Gemini 桌面应用（Gemini.exe / UI Automation）…")
+    gem = NativeGemini(log=lambda m: log_line(f"[{task_id}] {m}"))
+    try:
+        gem.connect(launch=True, timeout=45.0)
+    except WebError:
+        raise
+    except Exception as exc:
+        raise WebError(f"Gemini 桌面应用不可用：{exc}") from exc
+
+    def on_sent(st: dict) -> None:
+        cid = f"app-{task_id}"
+        update(conv_id=cid)
+        log_line(f"[{task_id}] 提示词已送达（conv_id={cid}）")
+
+    if conv_id and conv_id.startswith("app-"):
+        origin = conv_id[len("app-"):]
+        log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
+        gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
+    elif conv_id:
+        raise ConvNotFound(
+            f"会话 {conv_id} 是网页后端（chrome）产生的句柄，不是原生应用后端的 app-<task_id>；"
+            "续聊请加 --backend web，或重新 dispatch 一个 native 任务。"
+        )
+    else:
+        log_line(f"[{task_id}] 在 Gemini 应用中新建对话…")
+        gem.new_chat(timeout=min(30.0, timeout_sec))
+
+    update(status="running", running_at=time.time(), ui="native")
+    poll = float(args.poll or DEFAULT_POLL_SEC)
+    res = gem.ask(
+        prompt,
+        timeout_sec=timeout_sec,
+        stable_sec=2.0,
+        poll_sec=max(0.3, poll),
+        on_sent=on_sent,
+        log=lambda m: log_line(f"[{task_id}] {m}"),
+    )
+    res["conv_id"] = f"app-{task_id}"
+    return res
+
+
 def cmd_run(args) -> int:
     from gd_web import ConvNotFound, NotLoggedIn, PageNotReady, ReplyTimeout, SendFailed, WebError
 
@@ -391,76 +520,39 @@ def cmd_run(args) -> int:
         with contextlib.suppress(OSError):
             save_json(meta_path, meta)
 
-    log_line(f"[{task_id}] {kind} 开始 · 目录 {project_dir}" + (f" · 续聊 {conv_id}" if conv_id else ""))
+    backend = resolve_backend(getattr(args, "backend", None))
+    log_line(f"[{task_id}] {kind} 开始 · 目录 {project_dir} · 后端 {backend}" + (f" · 续聊 {conv_id}" if conv_id else ""))
     rc = 0
     try:
         with dispatch_lock(task_id, timeout_sec + 120, log=log_line):
-            update(status="dispatching", dispatched_at=time.time())
-            log_line(f"[{task_id}] 连接 Gemini 网页（{'无头' if HEADLESS else '有头'}模式，端口 {DEBUG_PORT}）…")
-            try:
-                cdp, web, _ = open_web(f"{BASE_URL}/")
-            except Exception as exc:
-                raise WebError(f"浏览器不可用：{exc}") from exc
-            try:
-                if conv_id and conv_id.startswith("local-"):
-                    # 新版 React 前端没有 /app/<id> 路由：沿用当前标签页上的会话，用任务 ID 指纹确认身份
-                    origin_tid = conv_id[len("local-"):]
-                    log_line(f"[{task_id}] 沿用当前标签页上的对话（本机会话 {conv_id}），校验身份…")
-                    web.open_existing_conversation(f"任务 ID：{origin_tid}", timeout=min(30.0, timeout_sec))
-                elif conv_id:
-                    log_line(f"[{task_id}] 打开已有对话 {conv_id} 并等待历史加载…")
-                    web.open_conversation(BASE_URL, conv_id, timeout=min(45.0, timeout_sec))
-                else:
-                    log_line(f"[{task_id}] 新建对话…")
-                    web.open_new_chat(BASE_URL, timeout=min(45.0, timeout_sec))
-                update(status="running", running_at=time.time())
-
-                def on_sent(st: dict) -> None:
-                    cid = st.get("convId") or st.get("conv_id") or ""
-                    if cid:
-                        update(conv_id=cid)
-                    log_line(f"[{task_id}] 提示词已送达" + (f"（conv_id={cid}）" if cid else ""))
-
-                try:
-                    probe = web.state()
-                    if probe.get("guest"):
-                        log_line(f"[{task_id}] 提示：当前 Gemini 为访客模式（未登录）；对话只保留在这个标签页，重启或新建对话后无法找回。")
-                except Exception:
-                    pass
-                res = web.ask(
-                    prompt,
-                    attach=attach,
-                    model=(args.model or "").strip(),
-                    timeout_sec=timeout_sec,
-                    stable_sec=1.6,
-                    poll_sec=float(args.poll or DEFAULT_POLL_SEC),
-                    on_sent=on_sent,
-                    log=lambda m: log_line(f"[{task_id}] {m}"),
-                )
-                reply = (res.get("text") or "").strip()
-                if not reply:
-                    raise SendFailed("Gemini 返回了空回答")
-                # 落盘：正文 + 末行 DONE（与原版 result.md 契约一致）
-                result_path.write_text(reply + "\n\nDONE\n", encoding="utf-8")
-                elapsed = time.time() - started
-                # 新版前端拿不到 URL 会话 ID：返回本机会话句柄 local-<task_id>，供 followup 在同一标签页续聊
-                final_conv = (res.get("conv_id") or "").strip() or f"local-{task_id}"
-                update(
-                    status="completed",
-                    conv_id=final_conv,
-                    ui=res.get("ui") or "",
-                    elapsed_sec=round(elapsed, 1),
-                    exit_code=0,
-                    finished_ts=time.time(),
-                )
-                if res.get("model_note"):
-                    update(model_note=res["model_note"])
-                log_line(f"[{task_id}] 完成，用时 {fmt_duration(elapsed)}，结果 {len(reply)} 字符 → {result_path}")
-                print(str(result_path.resolve()))
-                return 0
-            finally:
-                with contextlib.suppress(Exception):
-                    cdp.close()
+            update(status="dispatching", dispatched_at=time.time(), backend=backend)
+            if backend == "native":
+                res = _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line)
+            else:
+                res = _run_web(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line)
+            reply = (res.get("text") or "").strip()
+            if not reply:
+                raise SendFailed("Gemini 返回了空回答")
+            # 落盘：正文 + 末行 DONE（与原版 result.md 契约一致）
+            result_path.write_text(reply + "\n\nDONE\n", encoding="utf-8")
+            elapsed = time.time() - started
+            final_conv = (res.get("conv_id") or "").strip()
+            if not final_conv:
+                # 网页新版前端 / 原生应用均没有 URL 会话 ID：给本机会话句柄，供 followup 校验后续聊
+                final_conv = f"local-{task_id}" if backend == "web" else f"app-{task_id}"
+            update(
+                status="completed",
+                conv_id=final_conv,
+                ui=res.get("ui") or "",
+                elapsed_sec=round(elapsed, 1),
+                exit_code=0,
+                finished_ts=time.time(),
+            )
+            if res.get("model_note"):
+                update(model_note=res["model_note"])
+            log_line(f"[{task_id}] 完成，用时 {fmt_duration(elapsed)}，结果 {len(reply)} 字符 → {result_path}")
+            print(str(result_path.resolve()))
+            return 0
     except ReplyTimeout as exc:
         # 超时：已生成的部分正文先落盘（不写 DONE），方便用 --conv-id 续聊
         partial = (exc.partial or "").strip()
@@ -569,12 +661,49 @@ def cmd_status(args) -> int:
     return 0
 
 
-def cmd_check(args) -> int:
+def _check_native_section(target: str):
+    """打印原生应用后端状态。返回 True（可用）/ False（不可用）/ None（未安装且非强制 native）。"""
+    try:
+        from gd_native import NativeGemini, account_alias, app_exe, app_version, connected_folders_info, find_main_window
+    except Exception as exc:
+        print(f"  [X] 原生后端模块加载失败：{exc}")
+        return False
+    exe = app_exe()
+    if not exe:
+        print("  原生应用     : 未安装（%LOCALAPPDATA%\\Google\\Gemini 下没有 app-*\\Gemini.exe）")
+        return False if target == "native" else None
+    running = find_main_window() is not None
+    print(f"  原生应用     : {exe}  v{app_version()}（{'运行中' if running else '未运行'}）")
+    if target == "web":
+        return None
+    gem = NativeGemini(log=lambda m: print("      " + m))
+    try:
+        gem.connect(launch=True, timeout=45.0)
+    except Exception as exc:
+        print(f"  [X] 原生后端不可用：{exc}")
+        return False
+    st = gem.snapshot()
+    title = st.get("title") or "-"
+    print(f"  [√] 原生后端就绪：UIA 已附着 Gemini 应用（页面标题：{title}）")
+    if st.get("stop"):
+        print("      [注意] 应用当前正在生成回答")
+    elif not st.get("blank"):
+        print("      [注意] 输入框里有未发送草稿（派发前会中止以保护草稿）")
+    alias = account_alias()
+    folders = connected_folders_info()
+    accs = folders.get("accounts") or []
+    if accs:
+        for acc in accs:
+            who = acc.get("alias") or alias or "默认账号"
+            print(f"      已连接文件夹（{who}）：{', '.join(acc.get('mounted') or []) or '无'}；绑定会话 {len(acc.get('chats') or [])} 个")
+    else:
+        print("      应用内尚未连接本地文件夹（可选；native 后端 v1 为对话模式，不依赖它）")
+    return True
+
+
+def _check_web(_args) -> int:
     import gd_cdp
 
-    print(f"GeminiDock-Win {VERSION}")
-    print(f"  Python       : {sys.version.split()[0]} ({sys.executable})")
-    print(f"  状态目录     : {STATE_DIR}")
     print(f"  浏览器配置   : {PROFILE_DIR}")
     print(f"  调试端口     : {DEBUG_PORT}（{'存活' if gd_cdp.browser_version(DEBUG_PORT) else '未启动'}）")
     browser = gd_cdp.find_browser()
@@ -583,12 +712,6 @@ def cmd_check(args) -> int:
         return 11
     print(f"  浏览器       : {browser}")
     print(f"  站点         : {BASE_URL}（{'无头' if HEADLESS else '有头'}模式）")
-
-    if args.close:
-        ok = gd_cdp.close_browser(DEBUG_PORT)
-        print("  已关闭后台浏览器" if ok else "  关闭失败（可手动结束 chrome 进程）")
-        return 0 if ok else 11
-
     try:
         cdp, web, launched = open_web(f"{BASE_URL}/")
     except Exception as exc:
@@ -607,18 +730,89 @@ def cmd_check(args) -> int:
         ui = st.get("ui") or "unknown"
         if st.get("guest"):
             print(f"  [√] Gemini 网页可用：访客模式（未登录），输入框正常（页面前端：{ui}）")
-            print("      访客模式只适合临时自检；建议运行 geminidock login 登录自己的账号（会话可保留、能力更全）。")
+            print("      访客模式适合临时自检；登录后会话更完整（geminidock login --backend web）。")
         else:
             print(f"  [√] 已登录，Gemini 输入框可用（页面前端：{ui}）")
-            print("  一切就绪，可以直接派发任务。" + ("（本次新启动了后台浏览器）" if launched else ""))
+            print("  网页后端就绪。" + ("（本次新启动了后台浏览器）" if launched else ""))
         return 0
     finally:
         with contextlib.suppress(Exception):
             cdp.close()
 
 
+def cmd_check(args) -> int:
+    import gd_cdp
+
+    target = requested_backend(getattr(args, "backend", None))
+    resolved = resolve_backend(getattr(args, "backend", None))
+    print(f"GeminiDock-Win {VERSION}")
+    print(f"  Python       : {sys.version.split()[0]} ({sys.executable})")
+    print(f"  状态目录     : {STATE_DIR}")
+    print(f"  默认后端     : {resolved}（--backend native|web 可强制切换）")
+
+    if args.close:
+        ok = gd_cdp.close_browser(DEBUG_PORT)
+        print("  已关闭后台浏览器" if ok else "  关闭失败（可手动结束 chrome 进程）")
+        return 0 if ok else 11
+
+    native_rc = None
+    if target != "web":
+        print("--- 原生应用后端（Gemini.exe / UI Automation）---")
+        native_rc = _check_native_section(target)
+    web_rc = None
+    if target != "native":
+        print("--- 网页后端（Chrome DevTools Protocol）---")
+        web_rc = _check_web(args)
+
+    if target == "native":
+        return 0 if native_rc else 11
+    if target == "web":
+        return web_rc
+    return 0 if (native_rc or web_rc == 0) else 11
+
+
 def cmd_login(args) -> int:
     import gd_cdp
+
+    target = requested_backend(getattr(args, "backend", None))
+    if target in ("native", "auto"):
+        try:
+            from gd_native import NativeGemini, app_exe
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"原生后端模块不可用：{exc}")
+            return 11
+        if app_exe():
+            print("原生后端：登录就在 Gemini 桌面应用窗口里完成（与浏览器无关）。")
+            gem = NativeGemini(log=lambda m: print("  " + m))
+            try:
+                gem.connect(launch=True, timeout=45.0)
+                print("已检测到 Gemini 应用已登录且输入框可用，无需额外操作。")
+                return 0
+            except NotLoggedIn as exc:
+                print(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                print(f"当前状态：{exc}")
+            print("请在弹出的 Gemini 应用窗口里完成 Google 账号登录，检测到输入框后会自动继续（Ctrl+C 取消）…")
+            deadline = time.monotonic() + (600 if sys.stdin and sys.stdin.isatty() else 120)
+            try:
+                while time.monotonic() < deadline:
+                    time.sleep(2.0)
+                    try:
+                        g2 = NativeGemini()
+                        g2.connect(launch=False, timeout=3.0)
+                        print("登录成功！Gemini 应用输入框已可用，后续派发会直接复用。")
+                        return 0
+                    except Exception:
+                        continue
+            except KeyboardInterrupt:
+                eprint("已取消")
+                return 130
+            eprint("未检测到已登录的 Gemini 应用。可重跑 geminidock login --backend native。")
+            return 11
+        if target == "native":
+            eprint("未安装 Gemini 桌面应用，无法进行 native 登录。")
+            return 11
+        # auto 且未安装应用 → 走网页后端登录
 
     if not gd_cdp.find_browser():
         eprint("未找到 Chrome / Edge，请先安装 Chrome 或设置 GEMINIDOCK_BROWSER")
@@ -687,6 +881,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", help="项目文件夹路径（派发/追问的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（追问时即追问内容文件）")
     p.add_argument("--conv-id", help="已有会话 ID：在该对话中追问续做")
+    p.add_argument("--backend", help="后端：native（Gemini.exe 桌面应用 + UI Automation）或 web（Chrome 驱动 gemini.google.com）；默认 auto（装了桌面应用就优先 native）")
     p.add_argument("--model", help=f"指定模型名称（{MODEL_NAMES_HINT}）")
     p.add_argument("--attach", action="append", help="随消息上传的附件路径，可重复或用分号分隔")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待回答的总超时（分钟，默认 15）")
