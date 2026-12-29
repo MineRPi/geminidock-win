@@ -515,7 +515,7 @@ class NativeGemini:
             val = vp.CurrentValue or ""
             blank = "ql-blank" in (e.CurrentClassName or "")
             # 空输入框的 Value 是占位提示
-            if val.strip() in ("问问 Gemini", "你想研究什么？", "输入提示"):
+            if val.strip() in ("问问 Gemini", "你想研究什么？", "描述任务", "接着提问", "输入提示"):
                 blank = True
             return val, blank
         except Exception:
@@ -664,13 +664,13 @@ class NativeGemini:
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             st = self.snapshot()
-            if st["send_btn"] and (not st["blank"] or "PONG" in st["composer"]):
+            if st["send_btn"] and not st["blank"]:
                 return True
             time.sleep(0.3)
         return self.snapshot()["send_btn"]
 
-    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None) -> dict:
-        say = log or self.log
+    def _submit(self, prompt: str, say) -> None:
+        """把窗口短暂前置 → 键入提示词 → 回车发送 → 恢复原前台/最小化状态。失败抛 SendFailed。"""
         st = self.snapshot()
         if st["stop"]:
             raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发")
@@ -703,10 +703,215 @@ class NativeGemini:
                     break
         finally:
             self._restore_focus(prev_fg, was_iconic)
-
         if not sent_started:
             raise SendFailed("按回车发送后应用没有进入生成状态（可能焦点被抢占或界面已变化）")
 
+    # ---------------------------- 任务模式 + 已连接文件夹 ---------------------------- #
+
+    def toggle_states(self) -> dict:
+        """返回 {'对话': bool, '任务': bool} 的 ToggleState（读不到的不在字典里）。"""
+        out: dict = {}
+        for nm, e in self._buttons():
+            if nm in ("对话", "任务"):
+                try:
+                    tp = e.GetCurrentPattern(10015).QueryInterface(self.UIA.IUIAutomationTogglePattern)
+                    out[nm] = bool(tp.CurrentToggleState)
+                except Exception:
+                    pass
+        return out
+
+    def is_task_mode(self) -> bool:
+        st = self.snapshot()
+        comp = (st.get("composer") or "").strip()
+        if comp == "描述任务":
+            return True
+        if comp in ("问问 Gemini", "你想研究什么？"):
+            return False
+        ts = self.toggle_states()
+        return ts.get("任务") is True and ts.get("对话") is not True
+
+    def enter_task_mode(self, timeout: float = 10.0) -> None:
+        """把新对话切到「任务」模式（TogglePattern.Toggle，后台可完成）。"""
+        if self.is_task_mode():
+            return
+        btn = None
+        for nm, e in self._buttons():
+            if nm == "任务":
+                btn = e
+                break
+        if btn is None:
+            raise PageNotReady("当前界面找不到「任务」模式切换按钮")
+        try:
+            btn.GetCurrentPattern(10015).QueryInterface(self.UIA.IUIAutomationTogglePattern).Toggle()
+        except Exception as exc:
+            raise PageNotReady(f"切换任务模式失败：{exc}") from exc
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.is_task_mode():
+                return
+            time.sleep(0.3)
+        raise PageNotReady("点击「任务」后界面没有切到任务模式（占位符仍不是「描述任务」）")
+
+    def _mouse_click_element(self, element) -> bool:
+        """真实鼠标点击元素中心（给只有 Legacy 模式、点了才有反应的 folder-chip 用）。会还原光标位置。"""
+        try:
+            r = element.CurrentBoundingRectangle
+            cx, cy = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+            if cx <= 0 and cy <= 0:
+                return False
+            pt = wt.POINT()
+            _user32.GetCursorPos(ctypes.byref(pt))
+            _user32.SetCursorPos(int(cx), int(cy))
+            time.sleep(0.08)
+            _user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+            time.sleep(0.05)
+            _user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+            time.sleep(0.05)
+            _user32.SetCursorPos(pt.x, pt.y)
+            return True
+        except Exception:
+            return False
+
+    def _find_folder_chip(self):
+        for nm, e in self._buttons():
+            cl = e.CurrentClassName or ""
+            if "folder-chip" in cl:
+                return nm, e
+        return None, None
+
+    def folder_attached(self, mount_path: str) -> bool:
+        doc = self.snapshot()["doc"]
+        if "移除附加的文件夹" not in doc:
+            return False
+        base = os.path.basename(os.path.normpath(mount_path)).lower()
+        for nm, _e in self._buttons():
+            if nm.strip().lower() == base:
+                return True
+        return True  # 有"移除附加的文件夹"但没有同名按钮（名称可能被截断），按已附加处理
+
+    def attach_folder(self, mount_path: str, timeout: float = 15.0) -> None:
+        """在任务模式的新对话里附加已连接的文件夹。需要短暂把应用窗口前置（folder-chip 只能用真实鼠标点击）。"""
+        if self.folder_attached(mount_path):
+            return
+        want = os.path.normcase(os.path.normpath(mount_path))
+        prev_fg = int(_user32.GetForegroundWindow())
+        was_iconic = self._is_iconic()
+        ok = False
+        try:
+            if not self._focus_window():
+                raise PageNotReady("无法把 Gemini 应用窗口切到前台以点击「文件夹」按钮")
+            chip_name, chip = self._find_folder_chip()
+            if chip is None:
+                raise PageNotReady("任务模式下找不到「文件夹」按钮（folder-chip）")
+            self._mouse_click_element(chip)
+            # 等弹出文件夹选择菜单
+            popup_deadline = time.monotonic() + 5.0
+            items: list = []
+            while time.monotonic() < popup_deadline:
+                items = []
+                for e in self._find_all(50007):  # ListItem
+                    try:
+                        if "folder-menu-item" in (e.CurrentClassName or ""):
+                            items.append(e)
+                    except Exception:
+                        pass
+                if items:
+                    break
+                time.sleep(0.25)
+            if not items:
+                raise PageNotReady("点击「文件夹」后没有弹出文件夹选择菜单")
+            target = None
+            for e in items:
+                nm = (e.CurrentName or "")
+                if want in os.path.normcase(nm) or os.path.basename(want) in os.path.normcase(nm):
+                    target = e
+                    break
+            if target is None:
+                # 关闭弹层
+                _tap(0x1B)
+                names = "、".join((e.CurrentName or "").strip() for e in items)[:200]
+                raise PageNotReady(f"已连接文件夹列表里没有找到 {mount_path}（列表：{names}）。请先在 Gemini 应用任务模式里连接该文件夹。")
+            try:
+                target.GetCurrentPattern(10010).QueryInterface(self.UIA.IUIAutomationSelectionItemPattern).Select()
+            except Exception:
+                # 退回 Invoke / 真实点击
+                if not self._invoke(target):
+                    r = target.CurrentBoundingRectangle
+                    try:
+                        _user32.SetCursorPos(int((r.left + r.right) // 2), int((r.top + r.bottom) // 2))
+                        _user32.mouse_event(0x0002, 0, 0, 0, 0)
+                        _user32.mouse_event(0x0004, 0, 0, 0, 0)
+                    except Exception:
+                        pass
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                st = self.snapshot()
+                if "移除附加的文件夹" in st["doc"]:
+                    ok = True
+                    break
+                time.sleep(0.4)
+        finally:
+            self._restore_focus(prev_fg, was_iconic)
+        if not ok:
+            raise PageNotReady(f"已点击列表里的 {os.path.basename(os.path.normpath(mount_path))}，但界面没有出现已附加的文件夹标记")
+
+    def setup_task_chat(self, mount_path: str) -> None:
+        """新对话 → 任务模式 → 附加已连接文件夹。"""
+        self.enter_task_mode()
+        self.attach_folder(mount_path)
+
+    def ask_task(self, prompt: str, result_path, *, timeout_sec: float = 900.0, poll_sec: float = 1.0, on_sent=None, log=None) -> dict:
+        """任务模式：发送提示词后等待 Gemini 自己把成果写进 result.md（末行 DONE）。"""
+        from pathlib import Path
+
+        say = log or self.log
+        say(f"任务模式发送任务书指令（{len(prompt)} 字符）…")
+        self._submit(prompt, say)
+        if on_sent is not None:
+            try:
+                on_sent(self.snapshot())
+            except Exception:
+                pass
+        say("指令已送达，等待 Gemini 在已连接文件夹里写出 result.md…")
+
+        rp = Path(result_path)
+        sent_at = time.monotonic()
+        deadline = sent_at + timeout_sec
+        last_report = 0.0
+        last_doc_len = -1
+        max_bytes = 0
+        while time.monotonic() < deadline:
+            # 文件为准（与原版契约一致）
+            if rp.is_file():
+                try:
+                    raw = rp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    raw = ""
+                size = len(raw.encode("utf-8", errors="replace"))
+                if size > max_bytes:
+                    max_bytes = size
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                if lines and lines[-1].strip("`*_ \t\r") == "DONE":
+                    say(f"result.md 已完成（{len(lines)} 行，{size} 字节）")
+                    return {"text": raw.strip() + "\n", "conv_id": "", "title": self.snapshot()["title"], "ui": "native-task", "already_written": True}
+            now = time.monotonic()
+            if now - last_report >= 10.0:
+                last_report = now
+                try:
+                    st = self.snapshot()
+                    doc_len = st["doc_len"]
+                    tail = st["doc"].replace("\n", " ")[-90:]
+                except Exception:
+                    doc_len, tail = last_doc_len, ""
+                say(f"  任务进行中… 已跑 {fmt_elapsed(now - sent_at)} · result.md {max_bytes} 字节 · 界面：{tail}")
+            time.sleep(poll_sec)
+
+        # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
+        raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
+
+    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None) -> dict:
+        say = log or self.log
+        self._submit(prompt, say)
         if on_sent is not None:
             try:
                 on_sent(self.snapshot())
@@ -752,3 +957,10 @@ class NativeGemini:
         except Exception:
             partial = ""
         raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)
+
+
+def fmt_elapsed(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    if sec < 60:
+        return f"{sec:.0f}秒"
+    return f"{sec // 60:.0f}分{sec % 60:.0f}秒"

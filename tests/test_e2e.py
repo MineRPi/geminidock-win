@@ -281,6 +281,15 @@ def main() -> int:
             check("多轮对话取最后一条回答", gn.extract_last_answer(sample2) == "SECOND_ANSWER", gn.extract_last_answer(sample2))
             check("无回答时返回空串", gn.extract_last_answer("Google Gemini\n需要我为你做些什么？") == "")
             check("已连接文件夹解析函数可调用", isinstance(gn.connected_folders_info(), dict))
+            import geminidock as gd
+            proj = r"D://Code//DMES//sub"
+            mount = r"D://Code//DMES"
+            tp = gd.build_task_prompt(Path(proj), mount, "T1")
+            check("任务模式提示词用相对路径指向 brief.md", "sub/.gemini-task/T1/brief.md" in tp and "sub/.gemini-task/T1/result.md" in tp and "DONE" in tp, tp)
+            tp_same = gd.build_task_prompt(Path(mount), mount, "T1")
+            check("项目目录=挂载根时提示词用 .gemini-task 相对路径", tp_same.startswith("读 .gemini-task/T1/brief.md"), tp_same)
+            fp = gd.build_task_followup_prompt(Path(proj), mount, "T2", "T1")
+            check("任务模式追问指向上一轮 result.md", "任务 ID：T1" in fp and "sub/.gemini-task/T1/result.md" in fp and "sub/.gemini-task/T2/result.md" in fp, fp)
         except Exception as exc:
             check("原生后端模块可导入", False, f"{type(exc).__name__}: {exc}")
 

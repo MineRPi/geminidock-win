@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.3.0-win"
+VERSION = "0.4.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -287,6 +287,55 @@ def build_followup_prompt(project_dir: Path, task_id: str, conv_id: str, followu
 # --------------------------------------------------------------------------- #
 
 
+def build_task_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+    """任务模式 + 已连接文件夹的开场指令（沿用原版 macOS 版措辞：让 Gemini 自己读 brief.md、写 result.md）。"""
+    proj_canon = os.path.realpath(str(project_dir))
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    if os.path.normcase(mount_canon) == os.path.normcase(proj_canon):
+        return (
+            f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
+            f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
+            f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
+        )
+    rel_dir = os.path.relpath(proj_canon, mount_canon).replace("\\", "/")
+    rel_task = f"{rel_dir}/.gemini-task/{task_id}"
+    return (
+        f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
+        f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
+        f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
+    )
+
+
+def build_task_followup_prompt(project_dir: Path, mount_dir: str, task_id: str, origin_task_id: str = "") -> str:
+    """任务模式追问：旧任务会话在完成后已被应用断开文件夹连接，因此新开任务对话，
+    并让提示词指向上一次任务目录的 result.md 作为上下文（文件在盘上，上下文不断）。"""
+    proj_canon = os.path.realpath(str(project_dir))
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    same = os.path.normcase(mount_canon) == os.path.normcase(proj_canon)
+    rel_dir = "" if same else os.path.relpath(proj_canon, mount_canon).replace("\\", "/")
+    if origin_task_id:
+        prev = f"{rel_dir}/.gemini-task/{origin_task_id}/result.md" if rel_dir else f".gemini-task/{origin_task_id}/result.md"
+        head = f"【追问·新一轮任务】这是对上一轮任务（任务 ID：{origin_task_id}）的追问，上一轮结果在 {prev}，需要时请自行读取它了解上下文。\n"
+    else:
+        head = "【追问·新一轮任务】\n"
+    if same:
+        return (
+            f"{head}请以新一轮任务执行：读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
+            f"分批写同目录 .gemini-task/{task_id}/result.md，每做完一项追加，全部做完最后一行写 DONE；"
+            f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief 与上一轮结果文件执行）"
+        )
+    rel_task = f"{rel_dir}/.gemini-task/{task_id}"
+    return (
+        f"{head}请以新一轮任务执行：项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
+        f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
+        f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief 与上一轮结果文件执行）"
+    )
+
+
 def open_web(page_url_prefix: str):
     """确保浏览器在运行并把调试会话挂到 Gemini 页面。返回 (cdp, web, launched)。"""
     import gd_cdp
@@ -401,13 +450,33 @@ def _run_web(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_li
             cdp.close()
 
 
-def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line) -> dict:
+def _mount_for_dir(project_dir: Path) -> str:
+    """返回包含 project_dir 的已连接文件夹（最长前缀匹配），没有则返回空串。"""
+    try:
+        from gd_native import connected_folders_info
+    except Exception:
+        return ""
+    info = connected_folders_info()
+    pn = os.path.normcase(os.path.normpath(str(project_dir)))
+    best = ""
+    for acc in info.get("accounts", []):
+        for m in acc.get("mounted", []):
+            if not m:
+                continue
+            mn = os.path.normcase(os.path.normpath(str(m)))
+            if pn == mn or pn.startswith(mn.rstrip("\\/") + os.sep):
+                if len(mn) > len(os.path.normcase(os.path.normpath(best or ""))):
+                    best = str(m)
+    return best
+
+
+def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line, *, result_path=None, native_task=False, native_mount="") -> dict:
     from gd_native import NativeGemini
     from gd_web import ConvNotFound, WebError
 
     if attach:
-        log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --attach，附件未上传（任务书内容仍已内联发送）")
-    if (args.model or "").strip():
+        log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --attach，附件未上传")
+    if not native_task and (args.model or "").strip():
         log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --model，沿用应用内当前模型")
 
     log_line(f"[{task_id}] 连接 Gemini 桌面应用（Gemini.exe / UI Automation）…")
@@ -426,8 +495,16 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
 
     if conv_id and conv_id.startswith("app-"):
         origin = conv_id[len("app-"):]
-        log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
-        gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
+        if native_task:
+            # 任务对话完成后应用会断开该会话的文件夹连接（连接器 SessionComplete → Conversation removed），
+            # 原地追问调不动工具；因此新开任务对话，用上一轮 task 目录的 result.md 作为上下文
+            log_line(f"[{task_id}] 任务模式追问：新开任务对话，以上一轮任务 {origin} 的 result.md 作为上下文…")
+            gem.new_chat(timeout=min(30.0, timeout_sec))
+            log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
+            gem.setup_task_chat(native_mount)
+        else:
+            log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
+            gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
     elif conv_id:
         raise ConvNotFound(
             f"会话 {conv_id} 是网页后端（chrome）产生的句柄，不是原生应用后端的 app-<task_id>；"
@@ -436,17 +513,30 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
     else:
         log_line(f"[{task_id}] 在 Gemini 应用中新建对话…")
         gem.new_chat(timeout=min(30.0, timeout_sec))
+        if native_task:
+            log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
+            gem.setup_task_chat(native_mount)
 
-    update(status="running", running_at=time.time(), ui="native")
-    poll = float(args.poll or DEFAULT_POLL_SEC)
-    res = gem.ask(
-        prompt,
-        timeout_sec=timeout_sec,
-        stable_sec=2.0,
-        poll_sec=max(0.3, poll),
-        on_sent=on_sent,
-        log=lambda m: log_line(f"[{task_id}] {m}"),
-    )
+    update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
+    poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
+    if native_task:
+        res = gem.ask_task(
+            prompt,
+            result_path,
+            timeout_sec=timeout_sec,
+            poll_sec=max(0.5, poll),
+            on_sent=on_sent,
+            log=lambda m: log_line(f"[{task_id}] {m}"),
+        )
+    else:
+        res = gem.ask(
+            prompt,
+            timeout_sec=timeout_sec,
+            stable_sec=2.0,
+            poll_sec=poll,
+            on_sent=on_sent,
+            log=lambda m: log_line(f"[{task_id}] {m}"),
+        )
     res["conv_id"] = f"app-{task_id}"
     return res
 
@@ -483,14 +573,41 @@ def cmd_run(args) -> int:
     conv_id = (args.conv_id or "").strip()
     kind = "followup" if conv_id else "dispatch"
 
+    backend = resolve_backend(getattr(args, "backend", None))
+    native_task = False
+    native_mount = ""
+    if backend == "native":
+        native_mount = _mount_for_dir(project_dir)
+        want_mode = (getattr(args, "native_mode", None) or os.environ.get("GEMINIDOCK_NATIVE_MODE") or "auto").strip().lower()
+        if want_mode not in ("auto", "task", "chat"):
+            want_mode = "auto"
+        if want_mode == "task" and not native_mount:
+            mounted = []
+            with contextlib.suppress(Exception):
+                from gd_native import connected_folders_info
+
+                for acc in connected_folders_info().get("accounts", []):
+                    mounted.extend(acc.get("mounted") or [])
+            eprint("错误：--native-mode task 要求 --dir 位于 Gemini 应用已连接的文件夹内；当前已连接：" + ("、".join(mounted) or "无（请先在应用任务模式里连接文件夹）"))
+            return 2
+        native_task = (want_mode == "task") or (want_mode == "auto" and bool(native_mount))
+
     ensure_state_dirs()
     task_id, task_dir = create_task_dir(project_dir)
     (task_dir / "brief.md").write_text(brief_text + "\n", encoding="utf-8")
-    prompt = (
-        build_followup_prompt(project_dir, task_id, conv_id, brief_text, attach)
-        if kind == "followup"
-        else build_dispatch_prompt(project_dir, task_id, brief_text, attach)
-    )
+    if backend == "native" and native_task:
+        # 任务模式 + 已连接文件夹：Gemini 自己读 .gemini-task/<id>/brief.md 并写 result.md（与 macOS 原版一致）
+        if kind == "followup":
+            origin_tid = conv_id[len("app-"):] if conv_id.startswith("app-") else ""
+            prompt = build_task_followup_prompt(project_dir, native_mount, task_id, origin_tid) + f"（任务 ID：{task_id}）"
+        else:
+            prompt = build_task_prompt(project_dir, native_mount, task_id) + f"（任务 ID：{task_id}）"
+    else:
+        prompt = (
+            build_followup_prompt(project_dir, task_id, conv_id, brief_text, attach)
+            if kind == "followup"
+            else build_dispatch_prompt(project_dir, task_id, brief_text, attach)
+        )
     (task_dir / "prompt.md").write_text(prompt, encoding="utf-8")
     result_path = task_dir / "result.md"
     meta_path = TASKS_DIR / f"{task_id}.json"
@@ -520,21 +637,28 @@ def cmd_run(args) -> int:
         with contextlib.suppress(OSError):
             save_json(meta_path, meta)
 
-    backend = resolve_backend(getattr(args, "backend", None))
-    log_line(f"[{task_id}] {kind} 开始 · 目录 {project_dir} · 后端 {backend}" + (f" · 续聊 {conv_id}" if conv_id else ""))
+    mode_label = ""
+    if backend == "native":
+        mode_label = " · 任务模式+文件夹" if native_task else " · 对话模式"
+    log_line(f"[{task_id}] {kind} 开始 · 目录 {project_dir} · 后端 {backend}{mode_label}" + (f" · 续聊 {conv_id}" if conv_id else ""))
     rc = 0
     try:
         with dispatch_lock(task_id, timeout_sec + 120, log=log_line):
             update(status="dispatching", dispatched_at=time.time(), backend=backend)
             if backend == "native":
-                res = _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line)
+                res = _run_native(
+                    task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line,
+                    result_path=result_path, native_task=native_task, native_mount=native_mount,
+                )
             else:
                 res = _run_web(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line)
             reply = (res.get("text") or "").strip()
             if not reply:
                 raise SendFailed("Gemini 返回了空回答")
-            # 落盘：正文 + 末行 DONE（与原版 result.md 契约一致）
-            result_path.write_text(reply + "\n\nDONE\n", encoding="utf-8")
+            # 落盘：正文 + 末行 DONE（与原版 result.md 契约一致）。
+            # native 任务模式下 result.md 由 Gemini 自己写出（含 DONE），不再重写。
+            if not res.get("already_written"):
+                result_path.write_text(reply + "\n\nDONE\n", encoding="utf-8")
             elapsed = time.time() - started
             final_conv = (res.get("conv_id") or "").strip()
             if not final_conv:
@@ -697,7 +821,7 @@ def _check_native_section(target: str):
             who = acc.get("alias") or alias or "默认账号"
             print(f"      已连接文件夹（{who}）：{', '.join(acc.get('mounted') or []) or '无'}；绑定会话 {len(acc.get('chats') or [])} 个")
     else:
-        print("      应用内尚未连接本地文件夹（可选；native 后端 v1 为对话模式，不依赖它）")
+        print("      应用内尚未连接本地文件夹（native 将用对话模式；在应用任务模式里连接文件夹后可走「任务模式+文件夹」）")
     return True
 
 
@@ -882,6 +1006,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--brief", help="任务书文件路径（追问时即追问内容文件）")
     p.add_argument("--conv-id", help="已有会话 ID：在该对话中追问续做")
     p.add_argument("--backend", help="后端：native（Gemini.exe 桌面应用 + UI Automation）或 web（Chrome 驱动 gemini.google.com）；默认 auto（装了桌面应用就优先 native）")
+    p.add_argument("--native-mode", choices=["auto", "task", "chat"], help="native 后端模式：task=任务模式+已连接文件夹（Gemini 自己读写项目文件）；chat=普通对话；auto=--dir 位于已连接文件夹内时用 task，否则 chat")
     p.add_argument("--model", help=f"指定模型名称（{MODEL_NAMES_HINT}）")
     p.add_argument("--attach", action="append", help="随消息上传的附件路径，可重复或用分号分隔")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待回答的总超时（分钟，默认 15）")
