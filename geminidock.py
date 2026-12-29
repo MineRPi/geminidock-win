@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.5.0-win"
+VERSION = "0.5.1-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）

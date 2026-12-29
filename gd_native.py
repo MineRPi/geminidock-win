@@ -638,31 +638,33 @@ class NativeGemini:
         raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发（未打断现有生成）")
 
     def new_chat(self, timeout: float = 30.0) -> None:
-        self.wait_idle(timeout=timeout)
-        val, blank = self._value()
-        if not blank and val.strip():
-            raise PageNotReady("Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）")
-        el = self._find_new_chat_element()
-        if el is None:
-            raise PageNotReady("找不到「发起新对话」入口（应用界面可能已更新）")
-        for attempt in range(3):
-            if attempt == 0:
-                self._invoke(el)
-            else:
-                # 重试时重新找控件（界面可能已刷新）
-                el2 = self._find_new_chat_element()
-                if el2 is not None:
-                    self._invoke(el2)
-            deadline = time.monotonic() + 12.0
-            while time.monotonic() < deadline:
-                st = self.snapshot()
-                # 零态标题就是 "Google Gemini"；有对话的标题形如 "<标题> - Google Gemini"。
-                # 注意：窗口最小化时旧对话节点可能暂时留在 DOM 里（过渡未完成），所以不能靠 doc 是否残留回答来判断。
-                if (not st["stop"]) and st["blank"] and st["title"].strip() in ("Google Gemini", "Google Gemini - Google Gemini"):
-                    time.sleep(0.3)
-                    return
-                time.sleep(0.5)
-        raise PageNotReady("切换到新对话超时（界面可能不再是经典 Angular 版）")
+        with self._temporarily_visible():
+            self.wait_idle(timeout=timeout)
+            val, blank = self._value()
+            if not blank and val.strip():
+                raise PageNotReady("Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）")
+            el = self._find_new_chat_element()
+            if el is None:
+                raise PageNotReady("找不到「发起新对话」入口（应用界面可能已更新）")
+            for attempt in range(3):
+                if attempt == 0:
+                    self._invoke(el)
+                else:
+                    # 重试时重新找控件（界面可能已刷新）
+                    el2 = self._find_new_chat_element()
+                    if el2 is not None:
+                        self._invoke(el2)
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    st = self.snapshot()
+                    # 零态标题就是 "Google Gemini"；有对话的标题形如 "<标题> - Google Gemini"。
+                    # 注意：窗口最小化时旧对话节点可能暂时留在 DOM 里（过渡未完成），所以不能靠 doc 是否残留回答来判断。
+                    if (not st["stop"]) and st["blank"] and st["title"].strip() in ("Google Gemini", "Google Gemini - Google Gemini"):
+                        time.sleep(0.3)
+                        return
+                    time.sleep(0.5)
+            raise PageNotReady("切换到新对话超时（界面可能不再是经典 Angular 版）")
+
 
     def verify_fingerprint(self, fingerprint: str, timeout: float = 15.0) -> None:
         """校验应用当前展示的对话是否包含该指纹（用于 app-<task_id> 续聊）。"""
@@ -742,6 +744,19 @@ class NativeGemini:
         except Exception:
             return False
 
+    @contextlib.contextmanager
+    def _temporarily_visible(self, settle: float = 0.6):
+        """若窗口当前最小化则临时恢复（UIA 读取/无模式控件在其最小化时会冻结），退出时还原。"""
+        prev_fg = int(_user32.GetForegroundWindow())
+        was_iconic = self._is_iconic()
+        try:
+            if was_iconic:
+                _user32.ShowWindow(self.hwnd, SW_RESTORE)
+                time.sleep(settle)
+            yield
+        finally:
+            self._restore_focus(prev_fg, was_iconic)
+
     def _type_prompt(self, prompt: str) -> bool:
         """清空输入框并键入提示词，校验“发送”按钮出现。"""
         edit = self._edit()
@@ -788,8 +803,10 @@ class NativeGemini:
             for attempt in range(2):
                 if attempt == 1:
                     # 上一轮按回车后界面可能延迟数秒才开始生成：重试前先确认是否其实已发出
+                    # 判据用「对话文本变长 / 输入框已清空」，不单看 stop 按钮：
+                    # 网络失败时应用会短暂显示停止按钮随后把草稿退回输入框，单看 stop 会误判送达。
                     cur = self.snapshot()
-                    if cur["stop"] or (pre_len is not None and cur["doc_len"] > pre_len):
+                    if pre_len is not None and cur["doc_len"] > pre_len:
                         sent_started = True
                         break
                 if not self._focus_window():
@@ -808,7 +825,9 @@ class NativeGemini:
                 probe_end = time.monotonic() + 25.0
                 while time.monotonic() < probe_end:
                     cur = self.snapshot()
-                    if cur["stop"] or (cur["doc_len"] != pre_len) or cur["blank"]:
+                    # 以「对话文本变长」（用户消息进入对话）为送达判据：
+                    # UIA 在回车瞬间可能瞬时返回空输入框（blank=True），不能只凭 stop 或 blank 判定。
+                    if cur["doc_len"] != pre_len:
                         sent_started = True
                         break
                     time.sleep(0.25)
@@ -1219,9 +1238,10 @@ class NativeGemini:
             raise PageNotReady(f"已点击列表里的 {os.path.basename(os.path.normpath(mount_path))}，但界面没有出现已附加的文件夹标记")
 
     def setup_task_chat(self, mount_path: str) -> None:
-        """新对话 → 任务模式 → 附加已连接文件夹。"""
-        self.enter_task_mode()
-        self.attach_folder(mount_path)
+        """新对话 → 任务模式 → 附加已连接文件夹（期间临时恢复可见，避免最小化冻结 UIA 状态）。"""
+        with self._temporarily_visible():
+            self.enter_task_mode()
+            self.attach_folder(mount_path)
 
     def ask_task(self, prompt: str, result_path, *, timeout_sec: float = 900.0, poll_sec: float = 1.0, on_sent=None, log=None) -> dict:
         """任务模式：发送提示词后等待 Gemini 自己把成果写进 result.md（末行 DONE）。"""
