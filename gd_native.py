@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -114,6 +116,22 @@ def _type_text(text: str, guard=None) -> bool:
     if batch:
         _send_inputs(batch)
     return True
+
+
+
+def desktop_locked() -> bool:
+    """当前交互桌面是否处于锁屏（锁屏时无法前台输入/鼠标点击，渲染也可能被节流）。"""
+    try:
+        fg = _user32.GetForegroundWindow()
+        if not fg:
+            return False
+        cls = ctypes.create_unicode_buffer(64)
+        _user32.GetClassNameW(fg, cls, 64)
+        title = ctypes.create_unicode_buffer(128)
+        _user32.GetWindowTextW(fg, title, 128)
+        return cls.value == "Windows.UI.Core.CoreWindow" or ("锁屏" in title.value) or ("Lock Screen" in title.value)
+    except Exception:
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -389,6 +407,55 @@ def _strip_code_toolbar_noise(ans: str) -> str:
     return "\n".join(out).strip()
 
 
+def _reply_after_marker(doc: str, marker: str) -> tuple[bool, str]:
+    """在整页文本里取 marker（当前任务 ID）之后的最新回答。返回 (是否已有回答, 回答文本)。"""
+    if marker:
+        pos = doc.rfind(marker)
+        if pos < 0:
+            return False, ""
+        doc = doc[pos:]
+    if "\nGemini 说\n" not in doc and not doc.rstrip().endswith("Gemini 说"):
+        return False, ""
+    ans = extract_last_answer(doc)
+    return bool(ans), ans
+
+
+
+# --------------------------------------------------------------------------- #
+# 模型（模式选择器）解析
+# --------------------------------------------------------------------------- #
+
+_MODEL_ALIASES = {
+    "auto": "自动", "自动": "自动", "默认": "自动", "default": "自动",
+    "helium": "Helium", "日常": "Helium", "日常帮助": "Helium",
+    "neon": "Neon", "深入": "Neon", "更深": "Neon", "更深入的分析": "Neon",
+    "carbon": "Carbon", "代码": "Carbon", "代码和复杂工作": "Carbon",
+}
+
+
+def normalize_model(name: str) -> str:
+    raw = (name or "").strip()
+    low = raw.lower()
+    if low in _MODEL_ALIASES:
+        return _MODEL_ALIASES[low]
+    if raw in _MODEL_ALIASES:
+        return _MODEL_ALIASES[raw]
+    return raw
+
+
+def _parse_model_from_radio(raw: str) -> str:
+    """把单选名字（如 '已选中 日常帮助 Helium' / '自动 根据需求调整回答'）规整成模型名。"""
+    s = (raw or "").replace("已选中", "").replace("已选择", "").strip()
+    if not s:
+        return ""
+    if "自动" in s[:8] or s.lower().startswith("auto"):
+        return "自动"
+    m = re.search(r"[A-Za-z][A-Za-z0-9]+", s)
+    if m:
+        return m.group(0)
+    return s.split()[-1] if s.split() else s
+
+
 class NativeGemini:
     def __init__(self, log=None):
         self.log = log or (lambda *_: None)
@@ -579,7 +646,6 @@ class NativeGemini:
         if el is None:
             raise PageNotReady("找不到「发起新对话」入口（应用界面可能已更新）")
         for attempt in range(3):
-            before = self.snapshot()
             if attempt == 0:
                 self._invoke(el)
             else:
@@ -590,9 +656,10 @@ class NativeGemini:
             deadline = time.monotonic() + 12.0
             while time.monotonic() < deadline:
                 st = self.snapshot()
-                if (not st["stop"]) and st["blank"] and (not st["has_reply"]) and st["doc_len"] < 4000:
-                    return
-                if st["doc_len"] != before["doc_len"] and st["doc_len"] < 4000 and st["blank"] and not st["has_reply"]:
+                # 零态标题就是 "Google Gemini"；有对话的标题形如 "<标题> - Google Gemini"。
+                # 注意：窗口最小化时旧对话节点可能暂时留在 DOM 里（过渡未完成），所以不能靠 doc 是否残留回答来判断。
+                if (not st["stop"]) and st["blank"] and st["title"].strip() in ("Google Gemini", "Google Gemini - Google Gemini"):
+                    time.sleep(0.3)
                     return
                 time.sleep(0.5)
         raise PageNotReady("切换到新对话超时（界面可能不再是经典 Angular 版）")
@@ -601,36 +668,58 @@ class NativeGemini:
         """校验应用当前展示的对话是否包含该指纹（用于 app-<task_id> 续聊）。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            _title, txt = self._doc_text()
-            if fingerprint in txt and "\nGemini 说\n" in txt:
-                self.wait_idle(timeout=max(5.0, timeout))
-                return
+            title, txt = self._doc_text()
+            pos = txt.rfind(fingerprint)
+            if title.strip() != "Google Gemini" and pos >= 0:
+                tail = txt[pos:]
+                reply_pos = tail.rfind("\nGemini 说\n")
+                if reply_pos >= 0 or tail.rstrip().endswith("Gemini 说"):
+                    self.wait_idle(timeout=max(5.0, timeout))
+                    return
             time.sleep(0.6)
-        raise ConvNotFound(f"Gemini 应用当前对话里找不到标记「{fingerprint}」，可能已切到别的对话；请重新 dispatch 派发。")
+        raise ConvNotFound(f"Gemini 应用当前对话里找不到标记「{fingerprint}」及其后的回答，可能已切到别的对话或停在未发言的新对话；请重新 dispatch 派发。")
+
 
     # ---------------------------- 输入与发送 ---------------------------- #
 
     def _focus_window(self) -> bool:
-        """把应用窗口提到前台（必要时从最小化恢复）。成功返回 True。"""
+        """把应用窗口提到前台（必要时从最小化恢复）。成功返回 True。
+
+        Windows 前台锁会拦截普通进程的 SetForegroundWindow：依次尝试 AttachThreadInput、
+        轻敲 ALT（并向目标窗口轻敲一次以取得前台资格）、SwitchToThisWindow，多轮确认。
+        """
         try:
+            if _user32.GetForegroundWindow() == self.hwnd:
+                return True
             if _user32.IsIconic(self.hwnd):
                 _user32.ShowWindow(self.hwnd, SW_RESTORE)
-            fg = _user32.GetForegroundWindow()
-            if fg == self.hwnd:
-                return True
-            fg_tid = _user32.GetWindowThreadProcessId(fg, None)
+                time.sleep(0.25)
             cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
-            if fg_tid:
-                _user32.AttachThreadInput(cur_tid, fg_tid, True)
-            _user32.BringWindowToTop(self.hwnd)
-            ok = bool(_user32.SetForegroundWindow(self.hwnd))
-            if fg_tid:
-                _user32.AttachThreadInput(cur_tid, fg_tid, False)
-            if not ok or _user32.GetForegroundWindow() != self.hwnd:
-                # 发送 ALT 轻敲以解除前台锁
-                _tap(VK_MENU)
+            for _attempt in range(3):
+                fg = _user32.GetForegroundWindow()
+                fg_tid = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
+                if fg_tid:
+                    _user32.AttachThreadInput(cur_tid, fg_tid, True)
+                _user32.BringWindowToTop(self.hwnd)
                 _user32.SetForegroundWindow(self.hwnd)
-            time.sleep(0.25)
+                if fg_tid:
+                    _user32.AttachThreadInput(cur_tid, fg_tid, False)
+                time.sleep(0.12)
+                if _user32.GetForegroundWindow() == self.hwnd:
+                    time.sleep(0.1)
+                    return True
+                # 解除前台锁：本进程发一次 ALT 轻敲即取得前台资格
+                _send_inputs([_key(VK_MENU), _key(VK_MENU, 0, KEYEVENTF_KEYUP)])
+                time.sleep(0.08)
+                _user32.SetForegroundWindow(self.hwnd)
+                time.sleep(0.15)
+                if _user32.GetForegroundWindow() == self.hwnd:
+                    return True
+                with contextlib.suppress(Exception):
+                    _user32.SwitchToThisWindow(self.hwnd, True)
+                time.sleep(0.2)
+                if _user32.GetForegroundWindow() == self.hwnd:
+                    return True
             return _user32.GetForegroundWindow() == self.hwnd
         except Exception:
             return False
@@ -706,6 +795,233 @@ class NativeGemini:
         if not sent_started:
             raise SendFailed("按回车发送后应用没有进入生成状态（可能焦点被抢占或界面已变化）")
 
+    # ---------------------------- 模型切换（模式选择器） ---------------------------- #
+
+    def current_model(self) -> str:
+        """从「打开模式选择器，当前模式为“X”」按钮读出当前模型名。"""
+        for nm, _e in self._buttons():
+            m = re.search(r"当前模式为[“\"]([^”\"]+)[”\"]", nm or "")
+            if m:
+                return m.group(1)
+        return ""
+
+    def _mode_selector_button(self):
+        for nm, e in self._buttons():
+            if "模式选择器" in nm or "当前模式为" in nm:
+                return nm, e
+        return None, None
+
+    def _model_radios(self) -> list[tuple[object, str]]:
+        """当前弹出菜单里的模型单选（元素, 原始名字）。"""
+        out = []
+        try:
+            for e in self._find_all(50013):  # RadioButton
+                raw = (e.CurrentName or "").strip()
+                if raw:
+                    out.append((e, raw))
+        except Exception:
+            pass
+        return out
+
+    def _model_menu_expanded(self) -> bool:
+        btn = self._mode_selector_button()[1]
+        if btn is None:
+            return False
+        try:
+            ec = btn.GetCurrentPattern(10005).QueryInterface(self.UIA.IUIAutomationExpandCollapsePattern)
+            return int(ec.CurrentExpandCollapseState) != 0
+        except Exception:
+            return False
+
+    def _open_model_menu(self, allow_mouse: bool = False) -> list[str]:
+        """展开模式选择器，返回可选模型名列表。
+
+        优先 ExpandCollapsePattern.Expand()（纯后台，不抢焦点、不动鼠标）；
+        allow_mouse=True 且 Expand 没出菜单时，退回「窗口前置 + 真实点击」。
+        """
+        btn = self._mode_selector_button()[1]
+        if btn is None:
+            raise PageNotReady("当前界面找不到「模式选择器」按钮（模型选择入口）")
+        if not self._model_radios():
+            try:
+                ec = btn.GetCurrentPattern(10005).QueryInterface(self.UIA.IUIAutomationExpandCollapsePattern)
+                if int(ec.CurrentExpandCollapseState) == 0:
+                    ec.Expand()
+            except Exception:
+                pass
+        for _ in range(8):
+            radios = self._model_radios()
+            if radios:
+                return [_parse_model_from_radio(r) for _e, r in radios]
+            time.sleep(0.2)
+        # 最小化/被遮挡时 Chromium 会节流渲染，菜单 DOM 可能不更新：临时恢复窗口再试
+        if self._is_iconic():
+            try:
+                _user32.ShowWindow(self.hwnd, SW_RESTORE)
+                time.sleep(0.5)
+                btn2 = self._mode_selector_button()[1]
+                if btn2 is not None:
+                    ec2 = btn2.GetCurrentPattern(10005).QueryInterface(self.UIA.IUIAutomationExpandCollapsePattern)
+                    if int(ec2.CurrentExpandCollapseState) != 0:
+                        ec2.Collapse()
+                        time.sleep(0.2)
+                    ec2.Expand()
+                for _ in range(15):
+                    radios = self._model_radios()
+                    if radios:
+                        return [_parse_model_from_radio(r) for _e, r in radios]
+                    time.sleep(0.2)
+            except Exception:
+                pass
+        if allow_mouse:
+            self._focus_window()
+            time.sleep(0.2)
+            nm, b2 = self._mode_selector_button()
+            if b2 is not None:
+                self._mouse_click_element(b2)
+                for _ in range(15):
+                    radios = self._model_radios()
+                    if radios:
+                        return [_parse_model_from_radio(r) for _e, r in radios]
+                    time.sleep(0.2)
+        return []
+
+    def _close_model_menu(self) -> None:
+        """收起模型菜单：先用 Collapse()，若仍展开且应用在前台才按 ESC（绝不把 ESC 发到别的窗口）。"""
+        try:
+            btn = self._mode_selector_button()[1]
+            if btn is not None:
+                ec = btn.GetCurrentPattern(10005).QueryInterface(self.UIA.IUIAutomationExpandCollapsePattern)
+                if int(ec.CurrentExpandCollapseState) != 0:
+                    ec.Collapse()
+        except Exception:
+            pass
+        time.sleep(0.15)
+        if self._model_radios() and _user32.GetForegroundWindow() == self.hwnd:
+            _tap(0x1B)
+            time.sleep(0.1)
+
+    def _read_selected_from_menu(self) -> str:
+        """打开菜单读“已选中”的模型，然后收起（按钮文案可能滞后时的兜底）。"""
+        try:
+            options = self._open_model_menu(allow_mouse=False)
+            if not options:
+                return ""
+            selected = ""
+            for _e, raw in self._model_radios():
+                if "已选中" in raw or "已选择" in raw:
+                    selected = _parse_model_from_radio(raw)
+                    break
+            return selected
+        finally:
+            self._close_model_menu()
+
+    def list_models(self) -> dict:
+        """读取可选模型列表与当前模型（只读：展开读完即收起，不改选择）。"""
+        prev_fg = int(_user32.GetForegroundWindow())
+        was_iconic = self._is_iconic()
+        cur = self.current_model()
+        options: list[str] = []
+        try:
+            options = self._open_model_menu(allow_mouse=False)
+            for _e, raw in self._model_radios():
+                if "已选中" in raw or "已选择" in raw:
+                    cur = _parse_model_from_radio(raw) or cur
+                    break
+        finally:
+            self._close_model_menu()
+            if was_iconic:
+                self._restore_focus(prev_fg, was_iconic)
+        return {"current": cur, "models": options}
+
+    def set_model(self, name: str, log=None) -> str:
+        """切换当前对话的模型（模式选择器 → 单选）。返回切换后的模型名；失败抛 PageNotReady。"""
+        say = log or self.log
+        target = normalize_model(name)
+        if not target:
+            return self.current_model()
+        cur = self.current_model()
+        if cur and cur.lower() == target.lower():
+            return cur
+        prev_fg = int(_user32.GetForegroundWindow())
+        was_iconic = self._is_iconic()
+        chosen = ""
+        try:
+            self._close_model_menu()
+            options = self._open_model_menu(allow_mouse=True)
+            if not options:
+                if desktop_locked():
+                    raise PageNotReady("桌面处于锁屏状态，Gemini 应用界面被挂起，无法读取模型列表；请先解锁屏幕后重试。")
+                raise PageNotReady("打开模式选择器后没有读到可选的模型列表（Gemini 应用界面可能未刷新，请解锁屏幕/点开应用窗口后重试）")
+            radios = self._model_radios()
+            hit = None
+            for el, raw in radios:
+                label = _parse_model_from_radio(raw)
+                if label.lower() == target.lower():
+                    hit, chosen = el, label
+                    break
+            if hit is None:
+                for el, raw in radios:
+                    if target.lower() in raw.lower():
+                        hit, chosen = el, _parse_model_from_radio(raw)
+                        break
+            if hit is None:
+                avail = " / ".join(options)
+                raise PageNotReady(f"模式选择器里没有模型「{name}」。可选：{avail}")
+
+            def _is_active() -> bool:
+                now = self.current_model()
+                return bool(now) and now.lower() == chosen.lower()
+
+            # 方式一：SelectionItem.Select()（后台可用，最先尝试）
+            try:
+                hit.GetCurrentPattern(10010).QueryInterface(self.UIA.IUIAutomationSelectionItemPattern).Select()
+            except Exception:
+                pass
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and not _is_active():
+                time.sleep(0.3)
+            if not _is_active():
+                # 方式二：真实鼠标点击该单选项（需要前台）
+                if self._focus_window():
+                    time.sleep(0.2)
+                    radios2 = self._model_radios()
+                    hit2 = None
+                    for el, raw in radios2:
+                        if _parse_model_from_radio(raw).lower() == chosen.lower():
+                            hit2 = el
+                            break
+                    if hit2 is None:
+                        # 菜单可能被收起，重新展开
+                        self._open_model_menu(allow_mouse=True)
+                        for el, raw in self._model_radios():
+                            if _parse_model_from_radio(raw).lower() == chosen.lower():
+                                hit2 = el
+                                break
+                    if hit2 is not None:
+                        self._mouse_click_element(hit2)
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline and not _is_active():
+                        time.sleep(0.3)
+            if not _is_active():
+                # 按钮文案可能滞后：重新展开读“已选中”兜底
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    sel = self._read_selected_from_menu()
+                    if sel and sel.lower() == chosen.lower():
+                        return chosen
+                    time.sleep(0.5)
+                extra = "当前桌面处于锁屏状态，界面被系统挂起；" if desktop_locked() else ""
+                raise PageNotReady(
+                    f"模型切换未生效：目标「{chosen}」，但模式选择器仍显示「{self.current_model() or '未知'}」。"
+                    f"{extra}请解锁桌面并保持 Gemini 应用窗口可见后重试。"
+                )
+        finally:
+            self._close_model_menu()
+            self._restore_focus(prev_fg, was_iconic)
+        say(f"已切换模型 → {chosen}")
+        return chosen
+
     # ---------------------------- 任务模式 + 已连接文件夹 ---------------------------- #
 
     def toggle_states(self) -> dict:
@@ -721,36 +1037,49 @@ class NativeGemini:
         return out
 
     def is_task_mode(self) -> bool:
-        st = self.snapshot()
-        comp = (st.get("composer") or "").strip()
-        if comp == "描述任务":
-            return True
-        if comp in ("问问 Gemini", "你想研究什么？"):
-            return False
+        """是否处于任务模式：优先看 对话/任务 分段按钮的 ToggleState（新对话会记住上次切换的模式，占位符有滞后）。"""
         ts = self.toggle_states()
-        return ts.get("任务") is True and ts.get("对话") is not True
+        if "任务" in ts or "对话" in ts:
+            if "对话" in ts and ts.get("对话") is True and ts.get("任务") is not True:
+                return False
+            if "任务" in ts and ts.get("任务") is True and ts.get("对话") is not True:
+                return True
+        comp = (self.snapshot().get("composer") or "").strip()
+        return comp in ("描述任务", "接着提问")
+
+    def _toggle_segment(self, label: str, timeout: float = 10.0) -> None:
+        btn = None
+        for nm, e in self._buttons():
+            if nm == label:
+                btn = e
+                break
+        if btn is None:
+            raise PageNotReady(f"当前界面找不到「{label}」模式切换按钮")
+        try:
+            btn.GetCurrentPattern(10015).QueryInterface(self.UIA.IUIAutomationTogglePattern).Toggle()
+        except Exception as exc:
+            raise PageNotReady(f"切换「{label}」模式失败：{exc}") from exc
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ts = self.toggle_states()
+            if label == "任务" and ts.get("任务") is True and ts.get("对话") is not True:
+                return
+            if label == "对话" and ts.get("对话") is True and ts.get("任务") is not True:
+                return
+            time.sleep(0.3)
+        raise PageNotReady(f"点击「{label}」后界面没有切到{label}模式")
 
     def enter_task_mode(self, timeout: float = 10.0) -> None:
         """把新对话切到「任务」模式（TogglePattern.Toggle，后台可完成）。"""
         if self.is_task_mode():
             return
-        btn = None
-        for nm, e in self._buttons():
-            if nm == "任务":
-                btn = e
-                break
-        if btn is None:
-            raise PageNotReady("当前界面找不到「任务」模式切换按钮")
-        try:
-            btn.GetCurrentPattern(10015).QueryInterface(self.UIA.IUIAutomationTogglePattern).Toggle()
-        except Exception as exc:
-            raise PageNotReady(f"切换任务模式失败：{exc}") from exc
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.is_task_mode():
-                return
-            time.sleep(0.3)
-        raise PageNotReady("点击「任务」后界面没有切到任务模式（占位符仍不是「描述任务」）")
+        self._toggle_segment("任务", timeout=timeout)
+
+    def enter_chat_mode(self, timeout: float = 10.0) -> None:
+        """确保新对话处于「对话」模式（应用会记住上次切到的模式，可能默认开成任务模式）。"""
+        if not self.is_task_mode():
+            return
+        self._toggle_segment("对话", timeout=timeout)
 
     def _mouse_click_element(self, element) -> bool:
         """真实鼠标点击元素中心（给只有 Legacy 模式、点了才有反应的 folder-chip 用）。会还原光标位置。"""
@@ -909,7 +1238,7 @@ class NativeGemini:
         # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
         raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
 
-    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None) -> dict:
+    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None, marker: str = "") -> dict:
         say = log or self.log
         self._submit(prompt, say)
         if on_sent is not None:
@@ -945,15 +1274,15 @@ class NativeGemini:
                 time.sleep(poll_sec)
                 continue
             elapsed = time.monotonic() - sent_at
-            if elapsed >= 2.2 and cur["has_reply"] and (time.monotonic() - last_change) >= stable_sec:
-                answer = extract_last_answer(cur["doc"])
-                if answer:
+            if elapsed >= 2.2 and (time.monotonic() - last_change) >= stable_sec:
+                has_ans, answer = _reply_after_marker(cur["doc"], marker)
+                if has_ans and answer:
                     return {"text": answer.strip() + "\n", "conv_id": "", "title": cur["title"], "ui": "native"}
-                # 可能有 "Gemini 说" 但还在收尾，继续等
+                # 可能刚发出/还在收尾，继续等
             time.sleep(poll_sec)
 
         try:
-            partial = extract_last_answer(self.snapshot()["doc"])
+            _ok, partial = _reply_after_marker(self.snapshot()["doc"], marker)
         except Exception:
             partial = ""
         raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)

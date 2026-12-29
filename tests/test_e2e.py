@@ -290,6 +290,14 @@ def main() -> int:
             check("项目目录=挂载根时提示词用 .gemini-task 相对路径", tp_same.startswith("读 .gemini-task/T1/brief.md"), tp_same)
             fp = gd.build_task_followup_prompt(Path(proj), mount, "T2", "T1")
             check("任务模式追问指向上一轮 result.md", "任务 ID：T1" in fp and "sub/.gemini-task/T1/result.md" in fp and "sub/.gemini-task/T2/result.md" in fp, fp)
+            check("模型别名归一化 auto/自动", gn.normalize_model("auto") == "自动" and gn.normalize_model("自动") == "自动" and gn.normalize_model("默认") == "自动")
+            check("模型别名归一化 neon/深入", gn.normalize_model("neon") == "Neon" and gn.normalize_model("深入") == "Neon")
+            check("模型别名归一化 carbon/代码", gn.normalize_model("carbon") == "Carbon" and gn.normalize_model("代码") == "Carbon")
+            check("模型别名归一化 helium/日常", gn.normalize_model("helium") == "Helium" and gn.normalize_model("日常") == "Helium")
+            check("单选名字解析：已选中/自动/英文模型", gn._parse_model_from_radio("已选中 日常帮助 Helium") == "Helium"
+                  and gn._parse_model_from_radio("自动 根据需求调整回答") == "自动"
+                  and gn._parse_model_from_radio("更深入的分析 Neon") == "Neon"
+                  and gn._parse_model_from_radio("代码和复杂工作 Carbon") == "Carbon")
         except Exception as exc:
             check("原生后端模块可导入", False, f"{type(exc).__name__}: {exc}")
 

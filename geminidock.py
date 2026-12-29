@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.4.0-win"
+VERSION = "0.5.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -476,8 +476,7 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
 
     if attach:
         log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --attach，附件未上传")
-    if not native_task and (args.model or "").strip():
-        log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --model，沿用应用内当前模型")
+    want_model = ((args.model or "").strip() or (os.environ.get("GEMINIDOCK_MODEL") or "").strip())
 
     log_line(f"[{task_id}] 连接 Gemini 桌面应用（Gemini.exe / UI Automation）…")
     gem = NativeGemini(log=lambda m: log_line(f"[{task_id}] {m}"))
@@ -516,6 +515,14 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
         if native_task:
             log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
             gem.setup_task_chat(native_mount)
+        else:
+            gem.enter_chat_mode()
+
+    model_label = ""
+    if want_model:
+        log_line(f"[{task_id}] 切换模型 → {want_model} …")
+        model_label = gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
+        update(model_label=model_label)
 
     update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
     poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
@@ -536,9 +543,46 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
             poll_sec=poll,
             on_sent=on_sent,
             log=lambda m: log_line(f"[{task_id}] {m}"),
+            marker=f"任务 ID：{task_id}",
         )
     res["conv_id"] = f"app-{task_id}"
+    if model_label:
+        res["model_label"] = model_label
     return res
+
+
+def cmd_models(args) -> int:
+    target = requested_backend(getattr(args, "backend", None))
+    resolved = resolve_backend(getattr(args, "backend", None))
+    if resolved != "native":
+        print("models 子命令读取的是 Gemini 桌面应用的模型列表，需要 native 后端（当前解析为 web）。")
+        print("可用 --backend native 强制；web 后端的 --model 为实验性最佳努力，不提供列表。")
+        return 0
+    try:
+        from gd_native import NativeGemini
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"原生后端模块不可用：{exc}")
+        return 11
+    gem = NativeGemini(log=lambda m: print("  " + m))
+    try:
+        gem.connect(launch=True, timeout=45.0)
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"Gemini 桌面应用不可用：{exc}")
+        return 11
+    try:
+        info = gem.list_models()
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"读取模型列表失败：{exc}")
+        return 11
+    models = info.get("models") or []
+    print(f"当前模型 : {info.get('current') or '-'}")
+    if models:
+        print("可选模型 : " + " / ".join(models))
+    else:
+        print("可选模型 : （未能展开模式选择器：请确认 Gemini 应用已打开、桌面已解锁且窗口未被最小化遮挡，然后重试）")
+    print("别名     : auto/自动/默认 · helium/日常 · neon/深入 · carbon/代码   （派发时用 --model 指定，如 --model Neon）")
+    _ = target
+    return 0
 
 
 def cmd_run(args) -> int:
@@ -674,6 +718,8 @@ def cmd_run(args) -> int:
             )
             if res.get("model_note"):
                 update(model_note=res["model_note"])
+            if res.get("model_label"):
+                update(model_label=res["model_label"])
             log_line(f"[{task_id}] 完成，用时 {fmt_duration(elapsed)}，结果 {len(reply)} 字符 → {result_path}")
             print(str(result_path.resolve()))
             return 0
@@ -809,6 +855,12 @@ def _check_native_section(target: str):
     st = gem.snapshot()
     title = st.get("title") or "-"
     print(f"  [√] 原生后端就绪：UIA 已附着 Gemini 应用（页面标题：{title}）")
+    try:
+        cur_model = gem.current_model()
+        if cur_model:
+            print(f"      当前模型：{cur_model}（--model 可切换：自动 / Helium / Neon / Carbon）")
+    except Exception:
+        pass
     if st.get("stop"):
         print("      [注意] 应用当前正在生成回答")
     elif not st.get("blank"):
@@ -1007,7 +1059,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--conv-id", help="已有会话 ID：在该对话中追问续做")
     p.add_argument("--backend", help="后端：native（Gemini.exe 桌面应用 + UI Automation）或 web（Chrome 驱动 gemini.google.com）；默认 auto（装了桌面应用就优先 native）")
     p.add_argument("--native-mode", choices=["auto", "task", "chat"], help="native 后端模式：task=任务模式+已连接文件夹（Gemini 自己读写项目文件）；chat=普通对话；auto=--dir 位于已连接文件夹内时用 task，否则 chat")
-    p.add_argument("--model", help=f"指定模型名称（{MODEL_NAMES_HINT}）")
+    p.add_argument("--model", help="指定模型：native 支持 自动/Helium/Neon/Carbon（或其别名 auto/helium/neon/carbon，如 --model Neon）；web 为实验性最佳努力；也可用 models 子命令查看可选列表")
     p.add_argument("--attach", action="append", help="随消息上传的附件路径，可重复或用分号分隔")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待回答的总超时（分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询间隔秒数（默认 1）")
@@ -1044,6 +1096,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check(args)
     if cmd in ("status", "ps"):
         return cmd_status(args)
+    if cmd in ("models", "model"):
+        return cmd_models(args)
     if cmd in ("close", "quit", "stop"):
         import gd_cdp
 

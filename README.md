@@ -6,7 +6,7 @@
 
 | 后端 | 驱动对象 | 说明 |
 |---|---|---|
-| **native**（默认，装了桌面应用就用它） | 官方 Windows 版 **Gemini 桌面应用** `Gemini.exe`（Electron） | UI Automation（Windows 的 `AXUIElement` 等价物）。项目目录位于应用已连接的文件夹内时走 **任务模式 + 文件夹**：Gemini 自己读 `.gemini-task/<id>/brief.md`、自己读写项目文件、自己写 `result.md`（与 macOS 原版一致）；否则走 **对话模式**（任务书内联、宿主落盘 result.md） |
+| **native**（默认，装了桌面应用就用它） | 官方 Windows 版 **Gemini 桌面应用** `Gemini.exe`（Electron） | UI Automation（Windows 的 `AXUIElement` 等价物）。项目目录位于应用已连接的文件夹内时走 **任务模式 + 文件夹**：Gemini 自己读 `.gemini-task/<id>/brief.md`、自己读写项目文件、自己写 `result.md`（与 macOS 原版一致）；否则走 **对话模式**（任务书内联、宿主落盘 result.md）。支持 `--model` 在 自动 / Helium / Neon / Carbon 间切换 |
 | **web**（回退） | Chrome / Edge 里的 `gemini.google.com` | 零第三方依赖，内置最小 WebSocket + CDP 客户端；不依赖桌面应用、访客模式也能跑 |
 
 强制切换：`--backend native|web`，或环境变量 `GEMINIDOCK_BACKEND=native|web`（默认 `auto`：装了 Gemini 桌面应用优先 native，否则 web）。
@@ -79,7 +79,7 @@ python geminidock.py --dir "D:\my-project" --brief "D:\my-project\brief.md"
 | `--attach <文件>` | 随消息上传附件（仅 web 后端；native 暂不支持，会打警告） |
 | `--timeout <分钟>` | 等待的总超时，默认 15 |
 | `--poll <秒>` | 轮询间隔，默认 1 |
-| `--model <名称>` | 指定模型（仅 web 且实验性；native 暂不支持，会打警告） |
+| `--model <名称>` | 指定模型：native 支持 `自动` / `Helium` / `Neon` / `Carbon`（别名 `auto/自动/默认`、`helium/日常`、`neon/深入`、`carbon/代码`，大小写不敏感）；web 为实验性最佳努力 |
 
 其他子命令：
 
@@ -87,9 +87,24 @@ python geminidock.py --dir "D:\my-project" --brief "D:\my-project\brief.md"
 python geminidock.py check          # 自检（--backend native|web 可只看一边；--close 关闭后台浏览器）
 python geminidock.py login          # 登录
 python geminidock.py status [--all] [--json]
+python geminidock.py models         # 查看当前模型与可选模型（native：自动 / Helium / Neon / Carbon）
 python geminidock.py close          # 关闭 web 后台浏览器（不会关你的 Gemini 桌面应用）
 python geminidock.py version
 ```
+
+### 模型切换（`--model`，native）
+
+```powershell
+python geminidock.py --dir "D:\my-project" --brief brief.md --model Neon
+python geminidock.py models         # 先看可选：自动 / Helium / Neon / Carbon
+```
+
+- 对应界面上的「打开模式选择器，当前模式为“自动”」按钮：用 UIA `ExpandCollapsePattern.Expand()` 在后台展开菜单 → `SelectionItem.Select()` 选中目标 → 校验按钮文案变成 `当前模式为“X”` 并收起菜单。**不抢前台、不动鼠标、不依赖窗口在前台**（最小化也可）。
+- 极少数 Expand 没弹出菜单的情况下才回退「窗口前置 + 真实点击」。
+- 只切「模型」这 4 个单选项；对话模式菜单里额外的「思考等级」子菜单未支持。
+- 切换发生在每次派发/追问发送之前；实际切到的模型写进任务元数据 `model_label`（`status --json` 可见）。请求的名字不在菜单里时报错退出 11，并列出可选值。
+- 若桌面处于**锁屏**状态，界面可能不刷新导致切换校验失败（会明确报错提示解锁后重试）。
+- 未传 `--model` 时可设环境变量 `GEMINIDOCK_MODEL` 作为默认值。
 
 ### native 后端的界面行为（如实说明）
 
@@ -159,6 +174,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 | `GEMINIDOCK_BACKEND` | `auto` | `auto` / `native` / `web` |
 | `GEMINIDOCK_NATIVE_MODE` | `auto` | native 模式：`auto` / `task` / `chat`（同 `--native-mode`） |
 | `GEMINIDOCK_NATIVE_DISABLE` | 空 | 设为 `1` 让 auto 不走 native |
+| `GEMINIDOCK_MODEL` | 空 | native 未传 `--model` 时的默认模型（自动 / Helium / Neon / Carbon 或别名） |
 | `GEMINIDOCK_STATE_DIR` | `%LOCALAPPDATA%\GeminiDock-Win` | 状态目录（任务元数据、锁、日志、`pylibs`、web 配置） |
 | `GEMINIDOCK_PROFILE_DIR` | `<状态目录>\chrome-profile` | web 后端独立浏览器配置目录 |
 | `GEMINIDOCK_PORT` | `18766` | web 后端 Chrome 远程调试端口（仅 127.0.0.1） |
@@ -176,7 +192,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 - 任务模式每次派发/追问都**新开一个任务对话**（对话模式追问才是原地续聊）。
 - 任务模式里如果 Gemini 反问澄清而不是直接干活，`result.md` 不会出现，最终超时（退出 124）—— 任务书写清楚、别留歧义。
 - 依赖应用的经典 Angular 界面文案（「发起新对话」「任务」「文件夹」「描述任务」「为 Gemini 输入提示」「发送」「停止回答」「Gemini 说」）；若应用换成新版 React 界面或改文案，需要更新 `gd_native.py`。先用 `python geminidock.py check --backend native` 确认。
-- 不支持 `--attach` / `--model`（会警告并继续）。
+- 不支持 `--attach`（会警告并继续）。`--model` 支持 自动 / Helium / Neon / Carbon，见第 3 节「模型切换」；对话模式的「思考等级」子菜单未支持。
 - 首次使用需联网自动安装 `comtypes` 到状态目录 `pylibs`。
 - 任务模式的「添加新文件夹」会弹系统文件夹选择框，本工具不自动处理 —— 请先在应用里手动连接一次文件夹。
 
@@ -192,7 +208,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 python tests/test_e2e.py
 ```
 
-用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 45 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
+用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 50 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造 / 模型别名与单选名字解析单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
 
 ## 11. 文件清单
 
