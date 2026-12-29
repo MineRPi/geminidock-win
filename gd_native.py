@@ -689,11 +689,13 @@ class NativeGemini:
         轻敲 ALT（并向目标窗口轻敲一次以取得前台资格）、SwitchToThisWindow，多轮确认。
         """
         try:
-            if _user32.GetForegroundWindow() == self.hwnd:
-                return True
+            # 必须先恢复最小化窗口：窗口最小化时 GetForegroundWindow() 仍可能返回它的句柄，
+            # 若先判“已在前台”就会跳过恢复，导致键入的字符全送到最小化窗口而丢失。
             if _user32.IsIconic(self.hwnd):
                 _user32.ShowWindow(self.hwnd, SW_RESTORE)
-                time.sleep(0.25)
+                time.sleep(0.3)
+            if _user32.GetForegroundWindow() == self.hwnd and not _user32.IsIconic(self.hwnd):
+                return True
             cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
             for _attempt in range(3):
                 fg = _user32.GetForegroundWindow()
@@ -733,6 +735,13 @@ class NativeGemini:
         except Exception:
             pass
 
+    def _foreground_is_self(self) -> bool:
+        """前台窗口是否真是本应用（且未最小化）。"""
+        try:
+            return _user32.GetForegroundWindow() == self.hwnd and not _user32.IsIconic(self.hwnd)
+        except Exception:
+            return False
+
     def _type_prompt(self, prompt: str) -> bool:
         """清空输入框并键入提示词，校验“发送”按钮出现。"""
         edit = self._edit()
@@ -746,7 +755,7 @@ class NativeGemini:
         _ctrl_key(VK_A)
         _tap(VK_DELETE)
         time.sleep(0.1)
-        ok = _type_text(prompt, guard=lambda: _user32.GetForegroundWindow() == self.hwnd or (time.sleep(0.05) or False))
+        ok = _type_text(prompt, guard=lambda: self._foreground_is_self() or (time.sleep(0.05) or False))
         if not ok:
             return False
         # 校验：发送按钮出现 + 输入框非空（UIA 回读有延迟，轮询等待）
@@ -758,8 +767,12 @@ class NativeGemini:
             time.sleep(0.3)
         return self.snapshot()["send_btn"]
 
-    def _submit(self, prompt: str, say) -> None:
-        """把窗口短暂前置 → 键入提示词 → 回车发送 → 恢复原前台/最小化状态。失败抛 SendFailed。"""
+    def _submit(self, prompt: str, say, *, keep_visible: bool = False) -> None:
+        """把窗口短暂前置 → 键入提示词 → 回车发送。
+
+        keep_visible=True 时不立即恢复最小化/前台，留给调用方在等待结束后调用 _finish_wait()：
+        Chromium 窗口一旦最小化会冻结 UIA 无障碍树刷新，轮询读到的文档文本会停在发送瞬间。
+        """
         st = self.snapshot()
         if st["stop"]:
             raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发")
@@ -769,31 +782,52 @@ class NativeGemini:
         prev_fg = int(_user32.GetForegroundWindow())
         was_iconic = self._is_iconic()
         sent_started = False
+        self._wait_state = None
+        pre_len = None
         try:
             for attempt in range(2):
+                if attempt == 1:
+                    # 上一轮按回车后界面可能延迟数秒才开始生成：重试前先确认是否其实已发出
+                    cur = self.snapshot()
+                    if cur["stop"] or (pre_len is not None and cur["doc_len"] > pre_len):
+                        sent_started = True
+                        break
                 if not self._focus_window():
                     raise SendFailed("无法把 Gemini 应用窗口切到前台以键入提示词（可能被系统前台锁拦截）")
                 say(f"键入提示词（{len(prompt)} 字符）…" if attempt == 0 else "键入校验未通过，重新键入…")
                 if not self._type_prompt(prompt):
                     continue
-                # 发送前确认焦点仍在应用窗口
-                if _user32.GetForegroundWindow() != self.hwnd:
-                    self._focus_window()
+                # 发送前确认焦点仍在应用窗口且窗口不是最小化
+                if not self._foreground_is_self():
+                    if not self._focus_window():
+                        continue
                 pre = self.snapshot()
+                pre_len = pre["doc_len"]
                 _tap(VK_RETURN, 0x1C)
-                probe_end = time.monotonic() + 8.0
+                # 应用处理回车有延迟（实测可达 4 秒以上），这里给足 25 秒再判定是否发出
+                probe_end = time.monotonic() + 25.0
                 while time.monotonic() < probe_end:
                     cur = self.snapshot()
-                    if cur["stop"] or (cur["doc_len"] != pre["doc_len"]) or cur["blank"]:
+                    if cur["stop"] or (cur["doc_len"] != pre_len) or cur["blank"]:
                         sent_started = True
                         break
                     time.sleep(0.25)
                 if sent_started:
                     break
         finally:
-            self._restore_focus(prev_fg, was_iconic)
+            if keep_visible and sent_started:
+                self._wait_state = (prev_fg, was_iconic)
+            else:
+                self._restore_focus(prev_fg, was_iconic)
         if not sent_started:
             raise SendFailed("按回车发送后应用没有进入生成状态（可能焦点被抢占或界面已变化）")
+
+    def _finish_wait(self) -> None:
+        """等待结束后恢复发送前保存的最小化/前台状态（与 keep_visible=True 配对）。"""
+        state = getattr(self, "_wait_state", None)
+        self._wait_state = None
+        if state:
+            self._restore_focus(state[0], state[1])
 
     # ---------------------------- 模型切换（模式选择器） ---------------------------- #
 
@@ -1240,52 +1274,55 @@ class NativeGemini:
 
     def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None, marker: str = "") -> dict:
         say = log or self.log
-        self._submit(prompt, say)
-        if on_sent is not None:
-            try:
-                on_sent(self.snapshot())
-            except Exception:
-                pass
-        say("已发送，等待回答生成…")
+        self._submit(prompt, say, keep_visible=True)
+        try:
+            if on_sent is not None:
+                try:
+                    on_sent(self.snapshot())
+                except Exception:
+                    pass
+            say("已发送，等待回答生成…")
 
-        sent_at = time.monotonic()
-        deadline = sent_at + timeout_sec
-        last_sig = ""
-        last_change = time.monotonic()
-        max_len = 0
-        while time.monotonic() < deadline:
-            cur = self.snapshot()
-            if cur["stop"]:
-                sig = f"{cur['doc_len']}:stop"
+            sent_at = time.monotonic()
+            deadline = sent_at + timeout_sec
+            last_sig = ""
+            last_change = time.monotonic()
+            max_len = 0
+            while time.monotonic() < deadline:
+                cur = self.snapshot()
+                if cur["stop"]:
+                    sig = f"{cur['doc_len']}:stop"
+                    if sig != last_sig:
+                        last_sig = sig
+                        last_change = time.monotonic()
+                    if cur["doc_len"] > max_len:
+                        max_len = cur["doc_len"]
+                        say(f"  生成中… 页面文本 {max_len} 字符")
+                    time.sleep(poll_sec)
+                    continue
+                sig = f"{cur['doc_len']}"
                 if sig != last_sig:
                     last_sig = sig
                     last_change = time.monotonic()
-                if cur["doc_len"] > max_len:
-                    max_len = cur["doc_len"]
-                    say(f"  生成中… 页面文本 {max_len} 字符")
+                    if cur["doc_len"] > max_len:
+                        max_len = cur["doc_len"]
+                    time.sleep(poll_sec)
+                    continue
+                elapsed = time.monotonic() - sent_at
+                if elapsed >= 2.2 and (time.monotonic() - last_change) >= stable_sec:
+                    has_ans, answer = _reply_after_marker(cur["doc"], marker)
+                    if has_ans and answer:
+                        return {"text": answer.strip() + "\n", "conv_id": "", "title": cur["title"], "ui": "native"}
+                    # 可能刚发出/还在收尾，继续等
                 time.sleep(poll_sec)
-                continue
-            sig = f"{cur['doc_len']}"
-            if sig != last_sig:
-                last_sig = sig
-                last_change = time.monotonic()
-                if cur["doc_len"] > max_len:
-                    max_len = cur["doc_len"]
-                time.sleep(poll_sec)
-                continue
-            elapsed = time.monotonic() - sent_at
-            if elapsed >= 2.2 and (time.monotonic() - last_change) >= stable_sec:
-                has_ans, answer = _reply_after_marker(cur["doc"], marker)
-                if has_ans and answer:
-                    return {"text": answer.strip() + "\n", "conv_id": "", "title": cur["title"], "ui": "native"}
-                # 可能刚发出/还在收尾，继续等
-            time.sleep(poll_sec)
 
-        try:
-            _ok, partial = _reply_after_marker(self.snapshot()["doc"], marker)
-        except Exception:
-            partial = ""
-        raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)
+            try:
+                _ok, partial = _reply_after_marker(self.snapshot()["doc"], marker)
+            except Exception:
+                partial = ""
+            raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)
+        finally:
+            self._finish_wait()
 
 
 def fmt_elapsed(sec: float) -> str:
