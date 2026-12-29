@@ -6,7 +6,7 @@
 - **接口兼容**：同样的 `--dir / --brief / --conv-id / --timeout / --model`、同样的 `.gemini-task/<task_id>/result.md`（末行 `DONE`）、同样的 MCP 工具 `dispatch / followup / status`
 - **真后台**：默认无头（headless）模式跑在隔离的独立浏览器配置里，不抢前台、不碰你日常的 Chrome 窗口和登录态
 
-> 为什么不是照搬？原版靠 macOS 的辅助功能 API 驱动 `/Applications/Gemini.app`（任务模式可直接读写挂载目录）。Windows 没有 Gemini.app，也没有对应的本地文件夹挂载能力，所以这一版把后端整体换成了 **Chrome DevTools Protocol 驱动 gemini.google.com**：任务书内容内联进消息发给 Gemini，回答文本由宿主程序提取并落盘为 `result.md`。
+> **为什么不是照搬？** 原版靠 macOS 的辅助功能 API（`AXUIElement`）驱动 `/Applications/Gemini.app` 的任务模式并挂载本地目录。Google 已在 2026-09-10 推出官方 Windows 版 Gemini 桌面应用（`GeminiSetup.exe`，Electron 应用，装在 `%LOCALAPPDATA%\Google\Gemini`），并在 2026-12-15 给它加上了任务模式的"连接本机文件夹"（仅限 18+ 个人 Google 账号，且不含 EEA／英国／瑞士／尼日利亚）。本项目的 v1 走的是另一条更通用的路：**不依赖任何桌面应用**，直接用 **Chrome DevTools Protocol 驱动 gemini.google.com** —— 任务书内容内联进消息发给 Gemini，回答文本由宿主程序提取并落盘为 `result.md`。好处是免安装 Gemini 桌面应用、访客模式也能跑、跨账号/地区不受桌面应用功能门槛限制；代价是 Gemini 看不到本地磁盘，成果是文本而不是它自己写盘。驱动 Windows 原生桌面应用（Electron → CDP/UIA）的后端留作后续方向。
 
 ---
 
@@ -148,7 +148,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 ## 9. 已知限制
 
 - Gemini 网页版不能读写本地磁盘：**任务书必须自包含**；要让它看别的文件，用 `--attach` 上传，或把内容写进 `brief.md`。
-- 网页版没有"任务模式"的本地工具链（不能真帮你改仓库里的代码），它产出的是文本成果，由宿主（Cursor/Claude Code 等）拿着 `result.md` 去落地。
+- 网页版没有"任务模式"的本地工具链（不能真帮你改仓库里的代码），它产出的是文本成果，由宿主（Cursor/Claude Code 等）拿着 `result.md` 去落地。官方 Windows 桌面应用（Electron）自 2026-12 起支持任务模式连接本机文件夹，但本项目 v1 未驱动它。
 - 新版前端文本里的代码块已尽量还原为 ``` 围栏；偶发噪声（如个别按钮文案）可能残留。
 - `--model` 依赖页面上的模型选择器，属于尽力而为。
 - 依赖页面 DOM：站点改版可能导致选择器失效，此时先跑 `python geminidock.py check`，再调整 `gd_web.py` 里的 `_JS_LIB`。
