@@ -347,6 +347,15 @@ def main() -> int:
                 check("CLI pool-status 可调用", r.returncode == 0 and "复用池" in r.stdout, r.stdout[:80])
                 r = subprocess.run([sys.executable, str(ROOT / "geminidock.py"), "read-model", "--backend", "web"], capture_output=True, text=True, encoding="utf-8", env=env2, timeout=20)
                 check("CLI read-model(web) 输出 JSON 且标记不可读", json.loads(r.stdout.strip()).get("model_readable") is False, r.stdout[:120])
+                # 中途插话信号文件消费 + 新参数解析 + rename-conv 缺参
+                sf = tmp_home / "steer.txt"
+                sf.write_text("插话内容", encoding="utf-8")
+                got = gn.NativeGemini._consume_steer_file(str(sf))
+                check("steer-file 被读取并删除", got == "插话内容" and not sf.exists() and gn.NativeGemini._consume_steer_file(str(sf)) == "", got)
+                parsed = gd.build_parser().parse_args(["--dir", "x", "--brief", "y", "--steer-file", "s.txt", "--conv-title", "T1"])
+                check("CLI 接受 --steer-file 与 --conv-title", parsed.steer_file == "s.txt" and parsed.conv_title == "T1")
+                r = subprocess.run([sys.executable, str(ROOT / "geminidock.py"), "rename-conv"], capture_output=True, text=True, encoding="utf-8", env=env2, timeout=20)
+                check("rename-conv 缺参数返回 2", r.returncode == 2, f"rc={r.returncode}")
             finally:
                 for k, v in old_env.items():
                     if v is None:

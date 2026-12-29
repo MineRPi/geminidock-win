@@ -920,6 +920,7 @@ class NativeGemini:
         sent_started = False
         self._wait_state = None
         pre_len = None
+        entered = False
         try:
             for attempt in range(2):
                 if attempt == 1:
@@ -942,6 +943,7 @@ class NativeGemini:
                 pre = self.snapshot()
                 pre_len = pre["doc_len"]
                 _tap(VK_RETURN, 0x1C)
+                entered = True
                 # 应用处理回车有延迟（实测可达 4 秒以上），这里给足 25 秒再判定是否发出
                 probe_end = time.monotonic() + 25.0
                 while time.monotonic() < probe_end:
@@ -954,12 +956,17 @@ class NativeGemini:
                     time.sleep(0.25)
                 if sent_started:
                     break
+                if entered:
+                    # 已按下回车但未确认送达：绝不重新键入（否则可能把同一任务发两遍）→ 标记 MAYBE_SENT
+                    break
         finally:
             if keep_visible and sent_started:
                 self._wait_state = (prev_fg, was_iconic)
             else:
                 self._restore_focus(prev_fg, was_iconic)
         if not sent_started:
+            if entered:
+                raise SendFailed("按下回车后未确认消息已送达（MAYBE_SENT：可能已发送成功，请先检查应用当前对话再决定是否重派）")
             raise SendFailed("按回车发送后应用没有进入生成状态（可能焦点被抢占或界面已变化）")
 
     def _finish_wait(self) -> None:
@@ -1366,13 +1373,208 @@ class NativeGemini:
         if not ok:
             raise PageNotReady(f"已点击列表里的 {os.path.basename(os.path.normpath(mount_path))}，但界面没有出现已附加的文件夹标记")
 
+    # ---------------------------- 会话重命名 / 中途插话 ---------------------------- #
+
+    def _sidebar_conv_menu_buttons(self):
+        out = []
+        for nm, e in self._buttons():
+            if not (nm.startswith("“") and nm.endswith("”的更多选项")):
+                continue
+            try:
+                r = e.CurrentBoundingRectangle
+            except Exception:
+                continue
+            if r.right <= 0 or r.left > 340 or r.right > 340:
+                continue
+            out.append((r.top, nm, e, r))
+        out.sort(key=lambda x: x[0])
+        return out
+
+    def sidebar_conversations(self) -> list[str]:
+        """返回侧栏会话标题列表（按界面从上到下顺序，通常顶部为最近/当前的对话）。"""
+        return [nm[len("“"):-len("”的更多选项")] for _top, nm, _e, _r in self._sidebar_conv_menu_buttons()]
+
+    def rename_conversation(self, new_title: str, *, old_title: str = "", timeout: float = 15.0) -> str:
+        """重命名侧栏对话。old_title 指定则定位同名项，否则取最顶部（最近/当前）对话。成功返回新标题。"""
+        title = (new_title or "").strip()[:28]
+        if not title:
+            raise PageNotReady("重命名标题为空")
+        with self._temporarily_visible():
+            if not self._focus_window():
+                raise PageNotReady("无法把 Gemini 应用窗口切到前台以重命名对话")
+            convs = self._sidebar_conv_menu_buttons()
+            if not convs:
+                raise PageNotReady("侧栏里找不到可重命名的对话")
+            target = None
+            if old_title:
+                want = old_title.strip()
+                for _top, nm, e, _r in convs:
+                    if nm[len("“"):-len("”的更多选项")] == want:
+                        target = e
+                        break
+                if target is None:
+                    raise PageNotReady(f"侧栏里找不到原标题「{old_title}」的对话")
+            else:
+                target = convs[0][2]
+            if not self._mouse_click_element(target):
+                raise PageNotReady("无法点击会话的「更多选项」")
+            rename_el = None
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and rename_el is None:
+                time.sleep(0.2)
+                with contextlib.suppress(Exception):
+                    for e in self._find_all(50011):
+                        if (e.CurrentName or "").strip() == "重命名":
+                            rename_el = e
+                            break
+            if rename_el is None:
+                _tap(0x1B)
+                raise PageNotReady("会话菜单里找不到「重命名」项")
+            try:
+                rename_el.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+            except Exception:
+                self._mouse_click_element(rename_el)
+            edit = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and edit is None:
+                time.sleep(0.2)
+                with contextlib.suppress(Exception):
+                    for e in self._find_all(50004):
+                        cl = e.CurrentClassName or ""
+                        nm = (e.CurrentName or "").strip()
+                        if "native-input" in cl or nm == "重命名此对话":
+                            edit = e
+                            break
+            if edit is None:
+                _tap(0x1B)
+                raise PageNotReady("重命名对话框未出现输入框")
+            try:
+                edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern).SetValue(title)
+            except Exception as exc:
+                _tap(0x1B)
+                raise PageNotReady(f"写入新标题失败：{exc}") from exc
+            time.sleep(0.25)
+            confirm = None
+            with contextlib.suppress(Exception):
+                for e in self._find_all(50000):
+                    if (e.CurrentName or "").strip() == "重命名":
+                        confirm = e
+                        break
+            if confirm is None:
+                _tap(0x1B)
+                raise PageNotReady("重命名对话框缺少「重命名」确认按钮")
+            try:
+                confirm.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+            except Exception:
+                self._mouse_click_element(confirm)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                time.sleep(0.3)
+                if title in self.sidebar_conversations():
+                    return title
+            raise PageNotReady(f"已提交重命名，但侧栏未出现标题「{title}」")
+
+    def _stop_generation(self, timeout: float = 20.0) -> bool:
+        """点击「停止回答」并确认「要取消生成回答吗？」弹窗，等待生成停止。"""
+        btn = None
+        for nm, e in self._buttons():
+            if nm.startswith("停止"):
+                btn = e
+                break
+        if btn is None:
+            return not self.snapshot().get("stop")
+        try:
+            btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+        except Exception:
+            self._mouse_click_element(btn)
+        deadline = time.monotonic() + timeout
+        confirmed_at = 0.0
+        while time.monotonic() < deadline:
+            # 取消生成会弹确认框（按钮：不要 / 是，取消）
+            confirm = None
+            with contextlib.suppress(Exception):
+                for e in self._find_all(50000):
+                    if (e.CurrentName or "").strip() in ("是，取消", "停止生成", "确认停止"):
+                        confirm = e
+                        break
+            if confirm is not None:
+                try:
+                    confirm.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+                except Exception:
+                    self._mouse_click_element(confirm)
+                confirmed_at = time.monotonic()
+                time.sleep(0.5)
+                continue
+            time.sleep(0.35)
+            try:
+                if not self.snapshot().get("stop"):
+                    if confirmed_at or time.monotonic() > deadline - timeout + 1.5:
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def interject(self, prompt: str, say=None) -> None:
+        """运行中途插话：停止当前生成，并在同一对话里发送新指令（临时可见，结束后恢复）。"""
+        log = say or self.log
+        prompt = (prompt or "").strip()
+        if not prompt:
+            raise PageNotReady("中途插话内容为空")
+        with self._temporarily_visible():
+            if not self._focus_window():
+                raise SendFailed("无法把 Gemini 应用窗口切到前台以插入新指令")
+            st = self.snapshot()
+            if st.get("stop"):
+                log("检测到仍在生成，先停止当前回答…")
+                if not self._stop_generation():
+                    raise SendFailed("停止当前生成超时，无法插入新指令")
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                st = self.snapshot()
+                if (not st.get("stop")) and st.get("blank"):
+                    break
+                time.sleep(0.25)
+            if not self._focus_window():
+                raise SendFailed("切到前台失败，无法键入中途指令")
+            if not self._type_prompt(prompt):
+                raise SendFailed("中途指令键入校验失败")
+            pre_len = self.snapshot()["doc_len"]
+            _tap(VK_RETURN, 0x1C)
+            started = False
+            probe_end = time.monotonic() + 25.0
+            while time.monotonic() < probe_end:
+                cur = self.snapshot()
+                if cur["doc_len"] != pre_len:
+                    started = True
+                    break
+                time.sleep(0.25)
+            if not started:
+                raise SendFailed("中途指令发送后未进入对话")
+
+    @staticmethod
+    def _consume_steer_file(path: str) -> str:
+        if not path:
+            return ""
+        p = Path(path)
+        if not p.is_file():
+            return ""
+        try:
+            txt = p.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError:
+            return ""
+        if not txt:
+            return ""
+        with contextlib.suppress(OSError):
+            p.unlink()
+        return txt
+
     def setup_task_chat(self, mount_path: str) -> None:
         """新对话 → 任务模式 → 附加已连接文件夹（期间临时恢复可见，避免最小化冻结 UIA 状态）。"""
         with self._temporarily_visible():
             self.enter_task_mode()
             self.attach_folder(mount_path)
 
-    def ask_task(self, prompt: str, result_path, *, timeout_sec: float = 900.0, poll_sec: float = 1.0, on_sent=None, log=None) -> dict:
+    def ask_task(self, prompt: str, result_path, *, timeout_sec: float = 900.0, poll_sec: float = 1.0, on_sent=None, log=None, steer_file: str = "") -> dict:
         """任务模式：发送提示词后等待 Gemini 自己把成果写进 result.md（末行 DONE）。"""
         from pathlib import Path
 
@@ -1393,6 +1595,12 @@ class NativeGemini:
         last_doc_len = -1
         max_bytes = 0
         while time.monotonic() < deadline:
+            steer = self._consume_steer_file(steer_file)
+            if steer:
+                say("检测到中途插话文件，停止当前生成并发送新指令…")
+                self.interject(steer, say)
+                say("中途指令已发出，继续等待 result.md…")
+                last_report = 0.0
             # 文件为准（与原版契约一致）
             if rp.is_file():
                 try:
@@ -1421,7 +1629,7 @@ class NativeGemini:
         # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
         raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
 
-    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None, marker: str = "") -> dict:
+    def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None, marker: str = "", steer_file: str = "") -> dict:
         say = log or self.log
         self._submit(prompt, say, keep_visible=True)
         try:
@@ -1438,6 +1646,14 @@ class NativeGemini:
             last_change = time.monotonic()
             max_len = 0
             while time.monotonic() < deadline:
+                steer = self._consume_steer_file(steer_file)
+                if steer:
+                    say("检测到中途插话文件，停止当前生成并发送新指令…")
+                    self.interject(steer, say)
+                    say("中途指令已发出，继续等待回答…")
+                    last_sig = ""
+                    last_change = time.monotonic()
+                    continue
                 cur = self.snapshot()
                 if cur["stop"]:
                     sig = f"{cur['doc_len']}:stop"

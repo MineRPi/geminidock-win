@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.6.0-win"
+VERSION = "0.7.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -525,6 +525,7 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
 
     update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
     poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
+    steer_file = (getattr(args, "steer_file", None) or "").strip()
     if native_task:
         res = gem.ask_task(
             prompt,
@@ -533,6 +534,7 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
             poll_sec=max(0.5, poll),
             on_sent=on_sent,
             log=lambda m: log_line(f"[{task_id}] {m}"),
+            steer_file=steer_file,
         )
     else:
         res = gem.ask(
@@ -543,10 +545,19 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
             on_sent=on_sent,
             log=lambda m: log_line(f"[{task_id}] {m}"),
             marker=f"任务 ID：{task_id}",
+            steer_file=steer_file,
         )
     res["conv_id"] = f"app-{task_id}"
     if model_label:
         res["model_label"] = model_label
+    conv_title = (getattr(args, "conv_title", None) or "").strip()[:28]
+    if conv_title:
+        try:
+            actual = gem.rename_conversation(conv_title)
+            res["conv_title"] = actual
+            log_line(f"[{task_id}] 会话已重命名为「{actual}」")
+        except Exception as exc:  # noqa: BLE001
+            log_line(f"[{task_id}] [警告] 会话重命名失败（不影响任务结果）：{exc}")
     return res
 
 
@@ -722,6 +733,8 @@ def cmd_run(args) -> int:
                 update(model_note=res["model_note"])
             if res.get("model_label"):
                 update(model_label=res["model_label"])
+            if res.get("conv_title"):
+                update(conv_title=res["conv_title"])
             log_line(f"[{task_id}] 完成，用时 {fmt_duration(elapsed)}，结果 {len(reply)} 字符 → {result_path}")
             print(str(result_path.resolve()))
             return 0
@@ -753,6 +766,8 @@ def cmd_run(args) -> int:
     except (SendFailed, PageNotReady, WebError) as exc:
         rc = int(getattr(exc, "exit_code", 14) or 14)
         update(status="failed", elapsed_sec=round(time.time() - started, 1), exit_code=rc, error=str(exc), finished_ts=time.time())
+        if "MAYBE_SENT" in str(exc):
+            update(maybe_sent=True)
         log_line(f"[{task_id}] 失败：{exc}")
     except TimeoutError as exc:
         rc = 124
@@ -1274,6 +1289,40 @@ def cmd_conv_activity(args) -> int:
     return 0
 
 
+def cmd_rename_conv(args) -> int:
+    cid = (getattr(args, "conv_id", None) or "").strip()
+    title = ((getattr(args, "title", None) or getattr(args, "conv_title", None) or "")).strip()[:28]
+    if not cid or not title:
+        eprint("错误：rename-conv 需要 --conv-id 和 --title")
+        return 2
+    meta = _find_task_by_conv(cid)
+    if not meta:
+        print(json.dumps({"ok": False, "error": f"未找到会话 {cid} 对应的任务记录"}, ensure_ascii=False))
+        return 14
+    old_title = str(meta.get("conv_title") or "").strip()
+    records = _task_records()
+    is_latest = bool(records) and str(records[0].get("task_id") or "") == str(meta.get("task_id") or "")
+    if not old_title and not is_latest:
+        print(json.dumps({"ok": False, "error": "任务记录里没有原标题且该任务不是最近一条，无法在侧栏定位会话；下次派发请用 --conv-title 记录标题", "conv_id": cid}, ensure_ascii=False))
+        return 14
+    try:
+        from gd_native import NativeGemini
+
+        gem = NativeGemini(log=lambda m: None)
+        gem.connect(launch=True, timeout=45.0)
+        actual = gem.rename_conversation(title, old_title=old_title)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc), "conv_id": cid}, ensure_ascii=False))
+        return 14
+    meta_path = TASKS_DIR / f"{meta.get('task_id')}.json"
+    with contextlib.suppress(OSError):
+        fresh = read_json(meta_path) or {}
+        fresh["conv_title"] = actual
+        save_json(meta_path, fresh)
+    print(json.dumps({"ok": True, "conv_id": cid, "title": actual, "conv_title": actual}, ensure_ascii=False))
+    return 0
+
+
 def cmd_pool_status(args) -> int:
     _ = args
     print("当前没有会话复用池记录（Windows 版为单窗口模型：任务模式每次派发/追问自动新建对话并附加文件夹，不维护持久复用槽位）。")
@@ -1364,8 +1413,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attach", action="append", help="随消息上传的附件路径，可重复或用分号分隔")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待回答的总超时（分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询间隔秒数（默认 1）")
-    p.add_argument("--conv-title", help="记录到任务元数据的会话标题（Windows 版暂不改应用侧栏标题）")
-    p.add_argument("--title", help="配合 rename-conv 使用（Windows 版暂未支持应用侧栏重命名）")
+    p.add_argument("--conv-title", help="派发/追问完成后把侧栏对话重命名为该标题（≤28 字；同时写入任务元数据）")
+    p.add_argument("--title", help="配合 rename-conv 使用：新的侧栏对话标题（≤28 字）")
+    p.add_argument("--steer-file", help="中途插话信号文件路径：运行期间写入非空文本即可停止当前生成并发送新指令（消费后删除该文件）")
     p.add_argument("--line", help="记录到任务元数据的线名")
     p.add_argument("--app-tag", help="记录到任务元数据的 4 位短编号")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用（Windows 版忽略：无需预建复用槽位）")
@@ -1422,6 +1472,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_conv_health(args)
     if cmd in ("conv-activity",):
         return cmd_conv_activity(args)
+    if cmd in ("rename-conv",):
+        return cmd_rename_conv(args)
     if cmd == "pool-status":
         return cmd_pool_status(args)
     if cmd == "pool-free":
