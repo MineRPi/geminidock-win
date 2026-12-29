@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.5.2-win"
+VERSION = "0.6.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -50,8 +50,9 @@ BASE_URL = os.environ.get("GEMINIDOCK_BASE_URL", "https://gemini.google.com").st
 DEBUG_PORT = int(os.environ.get("GEMINIDOCK_PORT", "18766"))
 HEADLESS = not _env_flag("GEMINIDOCK_HEADFUL", False)
 
-if os.environ.get("GEMINIDOCK_STATE_DIR"):
-    STATE_DIR = Path(os.environ["GEMINIDOCK_STATE_DIR"])
+_STATE_ENV = os.environ.get("GEMINIDOCK_STATE_DIR") or os.environ.get("GEMINI_APP_RUN_STATE_DIR")
+if _STATE_ENV and _STATE_ENV.strip():
+    STATE_DIR = Path(_STATE_ENV.strip())
 elif os.name == "nt":
     STATE_DIR = Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "GeminiDock-Win"
 else:
@@ -451,32 +452,26 @@ def _run_web(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_li
 
 
 def _mount_for_dir(project_dir: Path) -> str:
-    """返回包含 project_dir 的已连接文件夹（最长前缀匹配），没有则返回空串。"""
+    """返回包含 project_dir 的已连接文件夹（按当前激活账号隔离；最长前缀匹配），没有则返回空串。"""
     try:
-        from gd_native import connected_folders_info
+        from gd_native import resolve_mount
+
+        return str(resolve_mount(str(project_dir)).get("mount_dir") or "")
     except Exception:
         return ""
-    info = connected_folders_info()
-    pn = os.path.normcase(os.path.normpath(str(project_dir)))
-    best = ""
-    for acc in info.get("accounts", []):
-        for m in acc.get("mounted", []):
-            if not m:
-                continue
-            mn = os.path.normcase(os.path.normpath(str(m)))
-            if pn == mn or pn.startswith(mn.rstrip("\\/") + os.sep):
-                if len(mn) > len(os.path.normcase(os.path.normpath(best or ""))):
-                    best = str(m)
-    return best
 
 
 def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line, *, result_path=None, native_task=False, native_mount="") -> dict:
     from gd_native import NativeGemini
-    from gd_web import ConvNotFound, WebError
+    from gd_web import ConvNotFound, PageNotReady, SessionSetupError, WebError
 
     if attach:
         log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --attach，附件未上传")
-    want_model = ((args.model or "").strip() or (os.environ.get("GEMINIDOCK_MODEL") or "").strip())
+    want_model = (
+        (args.model or "").strip()
+        or (os.environ.get("GEMINIDOCK_MODEL") or "").strip()
+        or (os.environ.get("GEMINI_APP_DEFAULT_MODEL") or "").strip()
+    )
 
     log_line(f"[{task_id}] 连接 Gemini 桌面应用（Gemini.exe / UI Automation）…")
     gem = NativeGemini(log=lambda m: log_line(f"[{task_id}] {m}"))
@@ -492,31 +487,35 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
         update(conv_id=cid)
         log_line(f"[{task_id}] 提示词已送达（conv_id={cid}）")
 
-    if conv_id and conv_id.startswith("app-"):
-        origin = conv_id[len("app-"):]
-        if native_task:
-            # 任务对话完成后应用会断开该会话的文件夹连接（连接器 SessionComplete → Conversation removed），
-            # 原地追问调不动工具；因此新开任务对话，用上一轮 task 目录的 result.md 作为上下文
-            log_line(f"[{task_id}] 任务模式追问：新开任务对话，以上一轮任务 {origin} 的 result.md 作为上下文…")
+    try:
+        if conv_id and conv_id.startswith("app-"):
+            origin = conv_id[len("app-"):]
+            if native_task:
+                # 任务对话完成后应用会断开该会话的文件夹连接（连接器 SessionComplete → Conversation removed），
+                # 原地追问调不动工具；因此新开任务对话，用上一轮 task 目录的 result.md 作为上下文
+                log_line(f"[{task_id}] 任务模式追问：新开任务对话，以上一轮任务 {origin} 的 result.md 作为上下文…")
+                gem.new_chat(timeout=min(30.0, timeout_sec))
+                log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
+                gem.setup_task_chat(native_mount)
+            else:
+                log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
+                gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
+        elif conv_id:
+            raise ConvNotFound(
+                f"会话 {conv_id} 是网页后端（chrome）产生的句柄，不是原生应用后端的 app-<task_id>；"
+                "续聊请加 --backend web，或重新 dispatch 一个 native 任务。"
+            )
+        else:
+            log_line(f"[{task_id}] 在 Gemini 应用中新建对话…")
             gem.new_chat(timeout=min(30.0, timeout_sec))
-            log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
-            gem.setup_task_chat(native_mount)
-        else:
-            log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
-            gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
-    elif conv_id:
-        raise ConvNotFound(
-            f"会话 {conv_id} 是网页后端（chrome）产生的句柄，不是原生应用后端的 app-<task_id>；"
-            "续聊请加 --backend web，或重新 dispatch 一个 native 任务。"
-        )
-    else:
-        log_line(f"[{task_id}] 在 Gemini 应用中新建对话…")
-        gem.new_chat(timeout=min(30.0, timeout_sec))
-        if native_task:
-            log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
-            gem.setup_task_chat(native_mount)
-        else:
-            gem.enter_chat_mode()
+            if native_task:
+                log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
+                gem.setup_task_chat(native_mount)
+            else:
+                gem.enter_chat_mode()
+    except PageNotReady as exc:
+        # 新建对话 / 切换任务模式 / 附加文件夹失败 → 对齐原版退出码 12（会话或任务模式异常）
+        raise SessionSetupError(str(exc)) from exc
 
     model_label = ""
     if want_model:
@@ -665,6 +664,9 @@ def cmd_run(args) -> int:
         "brief_path": str(task_dir / "brief.md"),
         "result_path": str(result_path),
         "conv_id": conv_id,
+        "conv_title": (getattr(args, "conv_title", None) or "").strip(),
+        "line": (getattr(args, "line", None) or "").strip(),
+        "app_tag": (getattr(args, "app_tag", None) or "").strip(),
         "model": (args.model or "").strip(),
         "pid": os.getpid(),
         "status": "queued",
@@ -1048,12 +1050,311 @@ def cmd_login(args) -> int:
     return 11
 
 
+def _find_task_by_conv(conv_id: str) -> dict:
+    """按 conv_id（app-<tid>、local-<tid>、task_id 或裸 tid）查找任务元数据。"""
+    cid = (conv_id or "").strip()
+    if not cid:
+        return {}
+    for meta in _task_records():
+        tid = str(meta.get("task_id") or "")
+        known = {str(meta.get("conv_id") or ""), tid, f"app-{tid}", f"local-{tid}"}
+        if cid in known:
+            return meta
+    return {}
+
+
+def cmd_resolve_mount(args) -> int:
+    if not args.dir:
+        eprint("错误：resolve-mount 必须指定 --dir <项目文件夹>")
+        return 2
+    try:
+        from gd_native import resolve_mount
+
+        data = resolve_mount(args.dir)
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"解析失败：{exc}")
+        return 11
+    if getattr(args, "json", False):
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    active = data.get("active_user_alias")
+    if active:
+        print(f"当前账号: {active}")
+    print(f"目标目录: {data.get('target_dir')}")
+    print(f"匹配方式: {data.get('folder_mode')}")
+    print(f"挂载目录: {data.get('mount_dir') or '（无，需先在 Gemini 应用任务模式里连接父目录）'}")
+    return 0
+
+
+def cmd_setup_roots(args) -> int:
+    try:
+        from gd_native import connected_mounts, resolve_mount
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"原生挂载模块不可用：{exc}")
+        return 11
+    roots = list(getattr(args, "roots", None) or [])
+    if not roots:
+        mounts = connected_mounts()
+        if not mounts:
+            eprint("[geminidock] 当前账号没有已连接文件夹；请在 Gemini 应用任务模式里连接父目录。")
+            return 13
+        for m in mounts:
+            print(f"[geminidock] 已连接父目录：{m}")
+        print("说明：Windows 版不会自动弹出系统文件夹选择框；新增目录请在 Gemini 应用 → 任务模式 → 文件夹 → 添加新文件夹 中完成。")
+        return 0
+    failed = 0
+    for raw in roots:
+        target = Path(raw).expanduser()
+        if not target.exists() or not target.is_dir():
+            eprint(f"[geminidock] 跳过不存在的目录：{target}")
+            continue
+        data = resolve_mount(str(target))
+        mode = data.get("folder_mode")
+        if mode in ("exact", "parent"):
+            print(f"[geminidock] 父目录就绪：{target} (mode={mode}, mount={data.get('mount_dir')})")
+        else:
+            eprint(f"[geminidock] 目录未连接：{target}（请在 Gemini 应用任务模式里连接该目录或其父目录）")
+            failed += 1
+    return 0 if failed == 0 else 13
+
+
+def cmd_connect_folder(args) -> int:
+    if not args.dir:
+        eprint("错误：connect-folder 必须指定 --dir <父目录>")
+        return 2
+    target = Path(args.dir).expanduser()
+    if not target.exists() or not target.is_dir():
+        eprint(f"错误：目录不存在或不是文件夹：{target}")
+        return 2
+    try:
+        from gd_native import resolve_mount
+
+        data = resolve_mount(str(target))
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"解析失败：{exc}")
+        return 11
+    mode = data.get("folder_mode")
+    if mode == "exact":
+        print(f"[geminidock] 目录已连接：{target} (mode=exact, mount={data.get('mount_dir')})")
+        return 0
+    if mode == "parent":
+        print(f"[geminidock] 目标已被已连接父目录覆盖：{target} (mode=parent, mount={data.get('mount_dir')})")
+        return 0
+    eprint("[geminidock] 该目录尚未连接。Windows 版无法自动操作系统文件夹选择框，请手动完成一次授权：")
+    eprint("  1) 打开 Gemini 桌面应用 → 任务模式 → 点击输入区「文件夹」→「添加新文件夹」")
+    eprint(f"  2) 选择目录：{target.resolve()}")
+    eprint("  3) 重新运行：geminidock check 或 geminidock resolve-mount --dir <目录>")
+    return 13
+
+
+def cmd_read_model(args) -> int:
+    resolved = resolve_backend(getattr(args, "backend", None))
+    if resolved != "native":
+        info = {"model_readable": False, "model_tier": "", "message": "web 后端不支持读取模型档位（仅 native 桌面应用支持）"}
+        print(json.dumps(info, ensure_ascii=False))
+        return 1
+    try:
+        from gd_native import NativeGemini
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"model_readable": False, "model_tier": "", "message": f"原生后端不可用：{exc}"}, ensure_ascii=False))
+        return 1
+    gem = NativeGemini(log=lambda m: None)
+    try:
+        gem.connect(launch=True, timeout=45.0)
+        tier = gem.current_model()
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"model_readable": False, "model_tier": "", "message": f"读取当前模型失败：{exc}"}, ensure_ascii=False))
+        return 1
+    if tier:
+        print(json.dumps({"model_readable": True, "model_tier": tier, "message": ""}, ensure_ascii=False))
+        return 0
+    print(json.dumps({"model_readable": False, "model_tier": "", "message": "未能从界面读到当前模型"}, ensure_ascii=False))
+    return 1
+
+
+def cmd_dump(args) -> int:
+    payload: dict = {
+        "version": VERSION,
+        "state_dir": str(STATE_DIR),
+        "backend": resolve_backend(getattr(args, "backend", None)),
+        "tasks_dir": str(TASKS_DIR),
+        "recent_tasks": [],
+        "running_tasks": [],
+    }
+    for meta in _task_records()[:10]:
+        row = {k: meta.get(k) for k in ("task_id", "kind", "status", "conv_id", "dir", "result_path", "exit_code", "elapsed_sec", "error")}
+        payload["recent_tasks"].append(row)
+        if meta.get("status") in ("queued", "dispatching", "running"):
+            payload["running_tasks"].append(meta.get("task_id"))
+    try:
+        from gd_native import (
+            account_alias,
+            app_exe,
+            app_version,
+            connected_mounts,
+            find_main_window,
+            native_installed,
+        )
+
+        payload["native"] = {
+            "installed": native_installed(),
+            "exe": str(app_exe()) if app_exe() else "",
+            "version": app_version(),
+            "window_found": find_main_window() is not None,
+            "account_alias": account_alias(),
+            "connected_mounts": connected_mounts(),
+        }
+    except Exception as exc:  # noqa: BLE001
+        payload["native"] = {"error": str(exc)}
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_dismiss_backup_prompt(args) -> int:
+    _ = args
+    print(json.dumps({"ok": True, "backup_skipped": False, "message": "Windows 版 Gemini 应用无备份上限提示卡片，无需处理"}, ensure_ascii=False))
+    return 0
+
+
+def cmd_conv_health(args) -> int:
+    cid = (getattr(args, "conv_id", None) or "").strip()
+    if not cid:
+        eprint("错误：conv-health 需要 --conv-id <会话ID>")
+        return 2
+    meta = _find_task_by_conv(cid)
+    if not meta:
+        data = {"ok": False, "code": 18, "conv_id": cid, "message": "未找到对应会话/任务记录，无法追问，请改用新派", "status": {}}
+        healthy, code = False, 18
+    else:
+        st = str(meta.get("status") or "")
+        if st == "completed":
+            healthy, code, msg = True, 0, "ok"
+        elif st in ("queued", "dispatching", "running"):
+            healthy, code, msg = False, 18, "原会话仍在运行中，无法追问，请改用新派"
+        else:
+            healthy, code, msg = False, 18, f"原会话不健康（上次状态：{st or 'unknown'}），建议改用新派"
+        status = {k: meta.get(k) for k in ("task_id", "kind", "status", "conv_id", "dir", "result_path", "elapsed_sec", "exit_code", "error", "model_label") if k in meta}
+        data = {"ok": healthy, "code": code, "conv_id": cid, "message": msg, "status": status}
+    if getattr(args, "json", False):
+        print(json.dumps(data, ensure_ascii=False))
+    elif not healthy:
+        eprint(f"错误：{data['message']}")
+    else:
+        print("ok")
+    return 0 if healthy else code
+
+
+def cmd_conv_activity(args) -> int:
+    cid = (getattr(args, "conv_id", None) or "").strip()
+    if not cid:
+        eprint("错误：conv-activity 需要 --conv-id <会话ID>")
+        return 2
+    meta = _find_task_by_conv(cid)
+    if not meta:
+        print(json.dumps({"ok": False, "conv_found": False, "conv_id": cid, "message": "未找到对应会话/任务记录"}, ensure_ascii=False))
+        return 1
+    st = str(meta.get("status") or "")
+    elapsed = meta.get("elapsed_sec")
+    if elapsed is None and meta.get("started_ts"):
+        elapsed = round(time.time() - float(meta["started_ts"]), 1)
+    data = {
+        "ok": True,
+        "conv_found": True,
+        "conv_id": cid,
+        "task_id": meta.get("task_id"),
+        "status": st,
+        "in_progress": st in ("queued", "dispatching", "running"),
+        "needs_attention": False,
+        "elapsed_sec": elapsed,
+        "result_path": meta.get("result_path") or "",
+        "exit_code": meta.get("exit_code"),
+        "error": meta.get("error") or "",
+    }
+    print(json.dumps(data, ensure_ascii=False))
+    return 0
+
+
+def cmd_pool_status(args) -> int:
+    _ = args
+    print("当前没有会话复用池记录（Windows 版为单窗口模型：任务模式每次派发/追问自动新建对话并附加文件夹，不维护持久复用槽位）。")
+    return 0
+
+
+def cmd_pool_free(args) -> int:
+    if not args.dir:
+        eprint("错误：pool-free 必须指定 --dir <项目文件夹>")
+        return 2
+    try:
+        from gd_native import resolve_mount
+
+        data = resolve_mount(args.dir)
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"解析失败：{exc}")
+        return 11
+    mounted = data.get("folder_mode") in ("exact", "parent") and bool(data.get("mount_dir"))
+    running = [
+        m for m in _task_records()
+        if m.get("status") in ("queued", "dispatching", "running") and pid_alive(int(m.get("pid") or 0))
+    ]
+    if not mounted:
+        payload = {
+            "ok": False, "free_count": 0, "busy_count": 0, "total_for_mount": 0,
+            "folder_mode": data.get("folder_mode", "unconnected"), "mount_dir": "",
+            "target_dir": data.get("target_dir", ""), "free_conv_ids": [],
+        }
+        print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False) else f"idle=0 total=0 mount=(未连接) target={payload['target_dir']}")
+        return 1
+    busy = 1 if running else 0
+    free = 0 if running else 1
+    payload = {
+        "ok": bool(free), "free_count": free, "busy_count": busy, "total_for_mount": 1,
+        "folder_mode": data.get("folder_mode"), "mount_dir": data.get("mount_dir", ""),
+        "target_dir": data.get("target_dir", ""), "free_conv_ids": ["single-slot"] if free else [],
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"idle={free} busy={busy} total=1 mount={payload['mount_dir']}")
+    return 0 if free else 1
+
+
+def cmd_prepare_pool(args) -> int:
+    if not args.dir:
+        eprint("错误：prepare-pool 必须指定 --dir <父目录>")
+        return 2
+    target = Path(args.dir).expanduser()
+    if not target.exists() or not target.is_dir():
+        eprint(f"错误：目录不存在或不是文件夹：{target}")
+        return 2
+    try:
+        from gd_native import resolve_mount
+
+        data = resolve_mount(str(target))
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"解析失败：{exc}")
+        return 11
+    mode = data.get("folder_mode")
+    if mode in ("exact", "parent"):
+        print(
+            f"[geminidock] 目录已连接（mount={data.get('mount_dir')}, mode={mode}）。"
+            "Windows 版任务模式每次派发/追问会自动新建对话并附加文件夹，无需预建复用槽位（--count 忽略）。"
+        )
+        return 0
+    eprint(f"[geminidock] 目录未连接：{target}；请先在 Gemini 应用任务模式里连接该目录或其父目录。")
+    return 13
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="geminidock",
-        description="Windows 版 GeminiDock：把浏览器里的 Gemini 网页版变成零弹窗后台子代理（CLI + MCP）",
+        description="Windows 版 GeminiDock：通过 UI Automation 驱动本机 Gemini 桌面应用（或 Chrome 驱动网页版），把 Gemini 变成后台子代理（CLI + MCP）",
     )
-    p.add_argument("command", nargs="?", help="子命令：login / check / status / close / version（省略则为派发任务）")
+    p.add_argument("command", nargs="?", help=(
+        "子命令：login / check / status / close / version / models / resolve-mount / setup-roots / "
+        "connect-folder / read-model / dump / conv-health / conv-activity / pool-status / pool-free / "
+        "prepare-pool / dismiss-backup-prompt（省略则为派发任务）"
+    ))
+    p.add_argument("roots", nargs="*", help="配合 setup-roots 使用：要检查/准备的父目录列表（省略则检查已连接目录）")
     p.add_argument("--dir", help="项目文件夹路径（派发/追问的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（追问时即追问内容文件）")
     p.add_argument("--conv-id", help="已有会话 ID：在该对话中追问续做")
@@ -1063,8 +1364,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attach", action="append", help="随消息上传的附件路径，可重复或用分号分隔")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待回答的总超时（分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询间隔秒数（默认 1）")
+    p.add_argument("--conv-title", help="记录到任务元数据的会话标题（Windows 版暂不改应用侧栏标题）")
+    p.add_argument("--title", help="配合 rename-conv 使用（Windows 版暂未支持应用侧栏重命名）")
+    p.add_argument("--line", help="记录到任务元数据的线名")
+    p.add_argument("--app-tag", help="记录到任务元数据的 4 位短编号")
+    p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用（Windows 版忽略：无需预建复用槽位）")
+    p.add_argument("--allow-folder-menu", action="store_true", help="兼容原版参数（Windows 版忽略）")
+    p.add_argument("--allow-open-panel", action="store_true", help="兼容原版参数（Windows 版忽略）")
     p.add_argument("--all", action="store_true", help="配合 status：显示全部历史记录")
-    p.add_argument("--json", action="store_true", help="配合 status：输出 JSON")
+    p.add_argument("--json", action="store_true", help="配合 status/resolve-mount/conv-health/pool-free 等：输出 JSON")
     p.add_argument("--close", action="store_true", help="配合 check：检查完关闭后台浏览器")
     return p
 
@@ -1098,6 +1406,28 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if cmd in ("models", "model"):
         return cmd_models(args)
+    if cmd in ("read-model",):
+        return cmd_read_model(args)
+    if cmd in ("resolve-mount",):
+        return cmd_resolve_mount(args)
+    if cmd in ("setup-roots",):
+        return cmd_setup_roots(args)
+    if cmd in ("connect-folder",):
+        return cmd_connect_folder(args)
+    if cmd in ("dump",):
+        return cmd_dump(args)
+    if cmd in ("dismiss-backup-prompt",):
+        return cmd_dismiss_backup_prompt(args)
+    if cmd in ("conv-health",):
+        return cmd_conv_health(args)
+    if cmd in ("conv-activity",):
+        return cmd_conv_activity(args)
+    if cmd == "pool-status":
+        return cmd_pool_status(args)
+    if cmd == "pool-free":
+        return cmd_pool_free(args)
+    if cmd in ("prepare-pool",):
+        return cmd_prepare_pool(args)
     if cmd in ("close", "quit", "stop"):
         import gd_cdp
 
@@ -1110,7 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if not args.dir or not args.brief:
-        eprint("错误：派发任务必须同时指定 --dir <项目文件夹> 与 --brief <任务书文件>；子命令见 geminidock check / login / status。")
+        eprint("错误：派发任务必须同时指定 --dir <项目文件夹> 与 --brief <任务书文件>；子命令见 geminidock --help（check / login / status / resolve-mount / ...）。")
         parser.print_help(sys.stderr)
         return 2
     return cmd_run(args)

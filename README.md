@@ -84,13 +84,39 @@ python geminidock.py --dir "D:\my-project" --brief "D:\my-project\brief.md"
 其他子命令：
 
 ```powershell
-python geminidock.py check          # 自检（--backend native|web 可只看一边；--close 关闭后台浏览器）
-python geminidock.py login          # 登录
+python geminidock.py check                 # 自检（--backend native|web；--close 关闭后台浏览器）
+python geminidock.py login                 # 登录
 python geminidock.py status [--all] [--json]
-python geminidock.py models         # 查看当前模型与可选模型（native：自动 / Helium / Neon / Carbon）
-python geminidock.py close          # 关闭 web 后台浏览器（不会关你的 Gemini 桌面应用）
+python geminidock.py models                # 查看当前模型与可选模型（native：自动 / Helium / Neon / Carbon）
+python geminidock.py read-model [--json]   # 只读当前模型档位（JSON：model_readable / model_tier）
+python geminidock.py close                 # 关闭 web 后台浏览器（不会关你的 Gemini 桌面应用）
 python geminidock.py version
+
+# —— 对齐原版的目录 / 会话 / 诊断命令（Windows 语义见下） ——
+python geminidock.py resolve-mount --dir "D:\my-project" [--json]   # 解析目录属于哪个已连接文件夹（exact/parent/unconnected）
+python geminidock.py setup-roots [目录 ...]                          # 校验父目录是否已连接；不带参数则列出已连接目录
+python geminidock.py connect-folder --dir "D:\my-projects"          # 已连接则直接通过；未连接给出应用内手动授权步骤（不自动操作系统对话框）
+python geminidock.py dump                                           # 状态/最近任务/原生应用信息 JSON
+python geminidock.py conv-health --conv-id <id> [--json]            # 检查 conv_id 是否可续聊；不健康退出 18
+python geminidock.py conv-activity --conv-id <id>                   # 当前任务活动快照 JSON
+python geminidock.py dismiss-backup-prompt                          # 无操作（Windows 应用无备份上限卡片），输出 JSON ok
+python geminidock.py pool-status                                    # 单窗口模型无持久池：输出说明并退出 0
+python geminidock.py pool-free --dir <项目目录> [--json]             # 目录已连接且当前无任务运行时 idle=1（单槽位语义）
+python geminidock.py prepare-pool --dir <父目录> [--count N]         # 校验目录已连接并提示无需预建槽位（--count 忽略）
 ```
+
+> **Windows 适配语义**：`pool-*` / `prepare-pool` 保留原版命令方便迁移，但 Windows 版是单窗口「每次派发新建对话」模型，不维护持久会话池；`connect-folder` 不能自动操作系统文件夹选择框，会给出应用内手动连接步骤；`--conv-title` / `--line` / `--app-tag` 目前只记录到任务元数据（不改应用侧栏标题）。
+
+### 安装、卸载与宿主接入脚本
+
+```powershell
+python install.py [--dry-run] [--add-path] [--prefix <目录>]   # 生成 geminidock.cmd / gemini-app-run.cmd 包装器（可选加入用户 PATH）
+python uninstall.py [--dry-run] [--all]                        # 删除包装器；--all 同时清理本工具写入的宿主 MCP 配置
+python scripts/setup_agent.py --agent cursor|codex|claude|antigravity|all [--dry-run]
+python scripts/doctor.py [--backend native|web|auto] [--skip-check]   # 环境体检（PASS/WARN/FAIL 汇总）
+```
+
+- `skills/gemini-app/SKILL.md` 为宿主 Agent 提供调用规范（与 `examples/AGENTS-snippet.md`、各宿主配置样例配套）。
 
 ### 模型切换（`--model`，native）
 
@@ -112,7 +138,8 @@ python geminidock.py models         # 先看可选：自动 / Helium / Neon / Ca
 - **新建对话会切换应用里当前的对话**（应用没有「后台新开对话」的入口），你原来停在哪个对话不受影响，之后在左侧会话列表点回去即可。
 - **键入提示词会让应用窗口短暂到前台**（Windows 下向 Electron 输入文字只能靠真实焦点 + `SendInput`，UIA `ValuePattern.SetValue` 实测不可靠）；任务模式下还用一次真实鼠标点击打开「文件夹」选择器（光标会瞬移后还原）。**不占用剪贴板**。
 - **对话模式等待回答期间窗口保持可见**（发送前若是最小化会先恢复）。原因：实测 Chromium 窗口最小化时会冻结 UIA 无障碍树刷新，读到的界面会停在发送瞬间，取不到回答。拿到回答（或超时/出错）后自动恢复：原本最小化就重新最小化，并尽量把焦点还给原前台窗口。
-- **草稿保护**：输入框里有未发送草稿，或应用正在生成别的回答时，直接中止并报错，不会覆盖草稿或打断生成。
+- **草稿保护与备份**：输入框里有未发送草稿，或应用正在生成别的回答时，直接中止并报错；中止前会把草稿备份到 `<状态目录>\draft-backups\draft-backup-*.txt`（尽量 `0600`），不会覆盖草稿或打断生成。
+- **多账号隔离**：读取 `account_config` 当前激活账号（可用 `GEMINI_APP_RUN_USER_ALIAS` 覆盖），只使用该账号在 `connected_folders.json` 中登记的已连接目录；`resolve-mount` / 派发 / 任务书路径提示一律按此解析。
 - 等待 Gemini 写 `result.md` 期间应用可以保持最小化，不影响文件写入和宿主轮询。
 
 ## 4. 接入 MCP 宿主（Cursor / Claude Code / Codex / Antigravity）
@@ -149,8 +176,10 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 | `0` | 成功，stdout 末行是 `result.md` 绝对路径 |
 | `2` | 参数错误（目录/任务书/附件不存在、`--native-mode task` 但目录不在已连接文件夹内等） |
 | `11` | 浏览器/桌面应用不可用、未登录、页面异常 |
-| `13` | 指定对话不存在（或与后端不匹配） |
+| `12` | 会话或任务模式准备失败（无法新建对话 / 切换任务模式 / 附加文件夹） |
+| `13` | 指定对话不存在（或与后端不匹配）/ 目录未连接（resolve-mount 以外的命令） |
 | `14` | 写入或发送提示词失败 |
+| `18` | `conv-health` / `conv-activity` 判断会话不健康（仍在运行 / 失败 / 找不到） |
 | `124` | 超时（已生成的部分正文 / Gemini 已写的部分 `result.md` 保留，不含 `DONE`） |
 | `130` | 中断 |
 
@@ -176,8 +205,10 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 | `GEMINIDOCK_BACKEND` | `auto` | `auto` / `native` / `web` |
 | `GEMINIDOCK_NATIVE_MODE` | `auto` | native 模式：`auto` / `task` / `chat`（同 `--native-mode`） |
 | `GEMINIDOCK_NATIVE_DISABLE` | 空 | 设为 `1` 让 auto 不走 native |
-| `GEMINIDOCK_MODEL` | 空 | native 未传 `--model` 时的默认模型（自动 / Helium / Neon / Carbon 或别名） |
-| `GEMINIDOCK_STATE_DIR` | `%LOCALAPPDATA%\GeminiDock-Win` | 状态目录（任务元数据、锁、日志、`pylibs`、web 配置） |
+| `GEMINIDOCK_MODEL` | 空 | native 未传 `--model` 时的默认模型（自动 / Helium / Neon / Carbon 或别名）；兼容原版别名 `GEMINI_APP_DEFAULT_MODEL` |
+| `GEMINI_APP_RUN_USER_ALIAS` / `GEMINIDOCK_USER_ALIAS` | 自动读 `account_config` | 显式指定 Gemini 应用账号别名（如 `user2`），严格按该账号的已连接目录隔离；`account_config` 不可读且未指定时回退全部账号 |
+| `GEMINI_APP_RUN_BIN` | 同目录 `geminidock.py` | `mcp_server.py` 调用的 CLI 路径（兼容原版变量名，`GEMINIDOCK_BIN` 优先） |
+| `GEMINIDOCK_STATE_DIR` | `%LOCALAPPDATA%\GeminiDock-Win` | 状态目录（任务元数据、锁、日志、`pylibs`、web 配置）；兼容原版别名 `GEMINI_APP_RUN_STATE_DIR` |
 | `GEMINIDOCK_PROFILE_DIR` | `<状态目录>\chrome-profile` | web 后端独立浏览器配置目录 |
 | `GEMINIDOCK_PORT` | `18766` | web 后端 Chrome 远程调试端口（仅 127.0.0.1） |
 | `GEMINIDOCK_BROWSER` | 自动探测 | Chrome/Edge 可执行文件路径 |
@@ -195,6 +226,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 - 任务模式里如果 Gemini 反问澄清而不是直接干活，`result.md` 不会出现，最终超时（退出 124）—— 任务书写清楚、别留歧义。
 - 依赖应用的经典 Angular 界面文案（「发起新对话」「任务」「文件夹」「描述任务」「为 Gemini 输入提示」「发送」「停止回答」「Gemini 说」）；若应用换成新版 React 界面或改文案，需要更新 `gd_native.py`。先用 `python geminidock.py check --backend native` 确认。
 - 不支持 `--attach`（会警告并继续）。`--model` 支持 自动 / Helium / Neon / Carbon，见第 3 节「模型切换」；对话模式的「思考等级」子菜单未支持。
+- 原版高级能力中暂未实现：`--steer-file` 中途插话、`--quality-gate` 质量门、`rename-conv` 真正的侧栏重命名、20h 主动重启等长任务自愈、`pool` 多槽并发复用（当前为单槽就绪语义）。
 - 首次使用需联网自动安装 `comtypes` 到状态目录 `pylibs`。
 - 任务模式的「添加新文件夹」会弹系统文件夹选择框，本工具不自动处理 —— 请先在应用里手动连接一次文件夹。
 
@@ -210,7 +242,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 python tests/test_e2e.py
 ```
 
-用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 50 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造 / 模型别名与单选名字解析单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
+用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 59 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令冒烟单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
 
 ## 11. 文件清单
 
@@ -222,6 +254,11 @@ geminidock-win/
 ├─ gd_web.py           # web 后端：Gemini 网页驱动（双前端选择器、输入发送、等待、提取、断线重连）
 ├─ mcp_server.py       # stdio MCP 服务（dispatch / followup / status）
 ├─ geminidock.cmd      # 方便加入 PATH 的包装脚本
+├─ install.py / uninstall.py   # 安装 / 卸载（生成与清理 geminidock.cmd、gemini-app-run.cmd，可选清理宿主配置）
+├─ scripts/
+│  ├─ setup_agent.py   # 写入 Cursor / Codex / Claude Code / Antigravity 的 MCP 配置（--dry-run）
+│  └─ doctor.py        # 环境体检（PASS/WARN/FAIL 汇总）
+├─ skills/gemini-app/SKILL.md  # 宿主 Agent 调用规范
 ├─ examples/           # brief 模板、各宿主 MCP 配置、AGENTS 片段
 ├─ tests/              # mock 页面 + 端到端测试
 ├─ LICENSE             # MIT

@@ -374,6 +374,11 @@ class SendFailed(WebError):
     exit_code = 14
 
 
+class SessionSetupError(WebError):
+    """会话或任务模式准备失败（无法新建对话 / 切换任务模式 / 附加文件夹）。对齐原版退出码 12。"""
+    exit_code = 12
+
+
 class ReplyTimeout(WebError):
     exit_code = 124
 

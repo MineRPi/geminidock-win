@@ -298,6 +298,62 @@ def main() -> int:
                   and gn._parse_model_from_radio("自动 根据需求调整回答") == "自动"
                   and gn._parse_model_from_radio("更深入的分析 Neon") == "Neon"
                   and gn._parse_model_from_radio("代码和复杂工作 Carbon") == "Carbon")
+
+            # ---------- 11. 覆盖补齐：账号隔离 / 挂载解析 / 草稿备份 / 新子命令 ----------
+            print("\n[11] 账号隔离、resolve-mount 与新增子命令")
+            import shutil as _sh
+            import tempfile as _tf
+            old_env = {k: os.environ.get(k) for k in ("LOCALAPPDATA", "GEMINI_APP_RUN_USER_ALIAS", "GEMINIDOCK_USER_ALIAS", "GEMINIDOCK_STATE_DIR")}
+            tmp_home = Path(_tf.mkdtemp(prefix="gd-unit-"))
+            try:
+                (tmp_home / "Google" / "Gemini" / "Config").mkdir(parents=True)
+                (tmp_home / "Google" / "Gemini" / "Config" / "account_config").write_text("user1\x10\x02", encoding="utf-8")
+                (tmp_home / "Gemini").mkdir(parents=True)
+                root_a = tmp_home / "work" / "a"
+                root_b = tmp_home / "work" / "b"
+                (root_a / "sub").mkdir(parents=True)
+                (root_b / "x").mkdir(parents=True)
+                (tmp_home / "Gemini" / "connected_folders.json").write_text(json.dumps({
+                    "accounts": {
+                        "h1": {"userAlias": "user1", "mounted": [str(root_a)]},
+                        "h2": {"userAlias": "user2", "mounted": [str(root_b)]},
+                    }
+                }), encoding="utf-8")
+                os.environ["LOCALAPPDATA"] = str(tmp_home)
+                for k in ("GEMINI_APP_RUN_USER_ALIAS", "GEMINIDOCK_USER_ALIAS"):
+                    os.environ.pop(k, None)
+                check("account_alias 清理控制字符", gn.account_alias() == "user1", repr(gn.account_alias()))
+                r1 = gn.resolve_mount(str(root_a / "sub"))
+                check("resolve_mount 当前账号 parent 匹配", r1["folder_mode"] == "parent" and os.path.normcase(r1["mount_dir"]) == os.path.normcase(str(root_a)), r1)
+                r_other = gn.resolve_mount(str(root_b / "x"))
+                check("多账号严格隔离：user1 看不到 user2 的目录", r_other["folder_mode"] == "unconnected", r_other)
+                os.environ["GEMINI_APP_RUN_USER_ALIAS"] = "user2"
+                r2 = gn.resolve_mount(str(root_b / "x"))
+                check("GEMINI_APP_RUN_USER_ALIAS 覆盖生效", r2["folder_mode"] == "parent" and r2["active_user_alias"] == "user2", r2)
+                os.environ.pop("GEMINI_APP_RUN_USER_ALIAS", None)
+                os.environ["GEMINIDOCK_STATE_DIR"] = str(tmp_home / "state")
+                bp = gn.backup_draft("draft-text-测试")
+                check("草稿备份落盘可读", Path(bp).is_file() and Path(bp).read_text(encoding="utf-8") == "draft-text-测试", bp)
+                env2 = os.environ.copy()
+                env2["LOCALAPPDATA"] = str(tmp_home)
+                env2["GEMINI_APP_RUN_USER_ALIAS"] = "user2"
+                r = subprocess.run([sys.executable, str(ROOT / "geminidock.py"), "resolve-mount", "--dir", str(root_b / "x"), "--json"],
+                                   capture_output=True, text=True, encoding="utf-8", env=env2, timeout=30)
+                j = json.loads(r.stdout.strip())
+                check("CLI resolve-mount --json 输出契约", r.returncode == 0 and j.get("folder_mode") == "parent" and j.get("active_user_alias") == "user2", r.stdout[:160])
+                r = subprocess.run([sys.executable, str(ROOT / "geminidock.py"), "dismiss-backup-prompt"], capture_output=True, text=True, encoding="utf-8", env=env2, timeout=20)
+                check("CLI dismiss-backup-prompt 返回 JSON ok", r.returncode == 0 and json.loads(r.stdout.strip()).get("ok") is True, r.stdout[:120])
+                r = subprocess.run([sys.executable, str(ROOT / "geminidock.py"), "pool-status"], capture_output=True, text=True, encoding="utf-8", env=env2, timeout=20)
+                check("CLI pool-status 可调用", r.returncode == 0 and "复用池" in r.stdout, r.stdout[:80])
+                r = subprocess.run([sys.executable, str(ROOT / "geminidock.py"), "read-model", "--backend", "web"], capture_output=True, text=True, encoding="utf-8", env=env2, timeout=20)
+                check("CLI read-model(web) 输出 JSON 且标记不可读", json.loads(r.stdout.strip()).get("model_readable") is False, r.stdout[:120])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                _sh.rmtree(tmp_home, ignore_errors=True)
         except Exception as exc:
             check("原生后端模块可导入", False, f"{type(exc).__name__}: {exc}")
 

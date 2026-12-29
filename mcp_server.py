@@ -22,10 +22,11 @@ import uuid
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-CLI_BIN = Path(os.environ.get("GEMINIDOCK_BIN") or (SCRIPT_DIR / "geminidock.py"))
+CLI_BIN = Path(os.environ.get("GEMINIDOCK_BIN") or os.environ.get("GEMINI_APP_RUN_BIN") or (SCRIPT_DIR / "geminidock.py"))
 
-if os.environ.get("GEMINIDOCK_STATE_DIR"):
-    STATE_DIR = Path(os.environ["GEMINIDOCK_STATE_DIR"])
+_STATE_ENV = os.environ.get("GEMINIDOCK_STATE_DIR") or os.environ.get("GEMINI_APP_RUN_STATE_DIR")
+if _STATE_ENV and _STATE_ENV.strip():
+    STATE_DIR = Path(_STATE_ENV.strip())
 elif os.name == "nt":
     STATE_DIR = Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "GeminiDock-Win"
 else:
@@ -71,7 +72,7 @@ def _spawn_kwargs() -> dict:
     return kw
 
 
-SERVER_INFO = {"name": "geminidock-win", "version": "0.5.2"}
+SERVER_INFO = {"name": "geminidock-win", "version": "0.6.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [

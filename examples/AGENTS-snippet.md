@@ -1,4 +1,4 @@
-## 子代理：GeminiDock-Win（Gemini 网页版）
+## 子代理：GeminiDock-Win（Gemini 桌面应用 / 网页版）
 
 - 工具：`dispatch`（新任务）、`followup`（沿用 `conv_id` 追问）、`status`（查任务/取结果）
 - 成果落在 `<项目>/.gemini-task/<task_id>/result.md`，末行 `DONE` 表示完成。

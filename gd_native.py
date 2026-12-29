@@ -140,8 +140,9 @@ def desktop_locked() -> bool:
 
 
 def _state_dir() -> Path:
-    if os.environ.get("GEMINIDOCK_STATE_DIR"):
-        return Path(os.environ["GEMINIDOCK_STATE_DIR"])
+    raw = os.environ.get("GEMINIDOCK_STATE_DIR") or os.environ.get("GEMINI_APP_RUN_STATE_DIR")
+    if raw and raw.strip():
+        return Path(raw.strip())
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "GeminiDock-Win"
     return Path.home() / ".local" / "share" / "geminidock-win"
@@ -309,16 +310,16 @@ def native_available() -> bool:
 
 
 def connected_folders_info() -> dict:
-    """读取应用自己的「已连接文件夹」注册表（只读展示用）。"""
+    """读取应用自己的「已连接文件夹」注册表（只读）。accounts 含全部账号，active_alias 为当前账号。"""
     base = os.environ.get("LOCALAPPDATA") or ""
     p = Path(base) / "Gemini" / "connected_folders.json"
+    out = {"accounts": [], "active_alias": user_alias()}
     if not p.is_file():
-        return {}
+        return out
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        return {}
-    out = {"accounts": []}
+        return out
     for _hash, acc in (data.get("accounts") or {}).items():
         out["accounts"].append(
             {
@@ -331,14 +332,122 @@ def connected_folders_info() -> dict:
 
 
 def account_alias() -> str:
+    """读取 Gemini 应用 account_config 中的当前激活账号别名（清掉 protobuf 残留的控制字符）。"""
     base = os.environ.get("LOCALAPPDATA") or ""
     p = Path(base) / "Google" / "Gemini" / "Config" / "account_config"
     try:
         txt = p.read_text(encoding="utf-8", errors="replace").strip().strip('"')
         lines = [ln.strip() for ln in txt.replace("\\n", "\n").splitlines() if ln.strip()]
-        return lines[-1] if lines else ""
+        if not lines:
+            return ""
+        raw = lines[-1]
+        # account_config 末尾可能带不可见控制字节（如 user1\x10\x02），只保留可见标识字符
+        cleaned = re.sub(r"[^A-Za-z0-9_.-]", "", raw)
+        return cleaned
     except OSError:
         return ""
+
+
+def user_alias() -> str:
+    """当前账号：GEMINI_APP_RUN_USER_ALIAS / GEMINIDOCK_USER_ALIAS 显式覆盖优先，否则读 account_config。"""
+    for name in ("GEMINI_APP_RUN_USER_ALIAS", "GEMINIDOCK_USER_ALIAS"):
+        v = (os.environ.get(name) or "").strip()
+        if v:
+            return v
+    return account_alias()
+
+
+def _norm_path(p: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
+
+
+def _is_root_like(p: str) -> bool:
+    """忽略磁盘根目录 / 用户主目录这类过宽挂载（对齐原版安全护栏）。"""
+    n = _norm_path(p)
+    drive, tail = os.path.splitdrive(n)
+    stripped = n.rstrip("\\/")
+    if not tail or not stripped or stripped == drive or stripped == drive + os.sep:
+        return True
+    try:
+        home = _norm_path(os.path.expanduser("~"))
+        if n == home:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def connected_mounts() -> list[str]:
+    """当前激活账号的已连接目录（严格按账号隔离；account_config 不可读且无覆盖时回退全部账号）。"""
+    info = connected_folders_info()
+    accounts = info.get("accounts") or []
+    active = info.get("active_alias") or ""
+    mounts: list[str] = []
+    if active:
+        matched = [a for a in accounts if (a.get("alias") or "").strip() == active]
+        if matched:
+            for a in matched:
+                mounts.extend(str(m) for m in (a.get("mounted") or []) if m)
+        # 显式/激活账号在注册表里没有记录：严格返回空，不串读其他账号
+    else:
+        for a in accounts:
+            mounts.extend(str(m) for m in (a.get("mounted") or []) if m)
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for m in mounts:
+        key = _norm_path(m)
+        if key in seen or _is_root_like(m):
+            continue
+        seen.add(key)
+        uniq.append(str(Path(m)))
+    return uniq
+
+
+def resolve_mount(project_dir: str) -> dict:
+    """解析目录对应的已连接文件夹（最长前缀；精确匹配优先）。返回原版 resolve-mount 兼容的 JSON 结构。"""
+    target = os.path.realpath(os.path.abspath(os.path.expanduser(str(project_dir))))
+    mounts = connected_mounts()
+    exact = ""
+    parent = ""
+    parent_len = -1
+    pn = _norm_path(target)
+    for m in mounts:
+        mn = _norm_path(m)
+        if pn == mn:
+            exact = m
+            break
+        prefix = mn.rstrip("\\/") + os.sep
+        if pn.startswith(prefix) and len(mn) > parent_len:
+            parent = m
+            parent_len = len(mn)
+    if exact:
+        mode, mount = "exact", exact
+    elif parent:
+        mode, mount = "parent", parent
+    else:
+        mode, mount = "unconnected", ""
+    return {
+        "ok": True,
+        "target_dir": target,
+        "folder_mode": mode,
+        "mount_dir": str(Path(mount)) if mount else "",
+        "active_user_alias": user_alias(),
+        "connected_folders": mounts,
+    }
+
+
+def backup_draft(text: str) -> str:
+    """把未发送草稿落盘备份到状态目录（尽量设 0600），返回备份文件路径。"""
+    base = _state_dir() / "draft-backups"
+    base.mkdir(parents=True, exist_ok=True)
+    name = f"draft-backup-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.txt"
+    path = base / name
+    path.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return str(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -642,7 +751,13 @@ class NativeGemini:
             self.wait_idle(timeout=timeout)
             val, blank = self._value()
             if not blank and val.strip():
-                raise PageNotReady("Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）")
+                backup = ""
+                with contextlib.suppress(Exception):
+                    backup = backup_draft(val)
+                raise PageNotReady(
+                    "Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）"
+                    + (f"；草稿已备份到 {backup}" if backup else "")
+                )
             el = self._find_new_chat_element()
             if el is None:
                 raise PageNotReady("找不到「发起新对话」入口（应用界面可能已更新）")
@@ -792,7 +907,13 @@ class NativeGemini:
         if st["stop"]:
             raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发")
         if not st["blank"] and st["composer"].strip():
-            raise PageNotReady("Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）")
+            backup = ""
+            with contextlib.suppress(Exception):
+                backup = backup_draft(st["composer"])
+            raise PageNotReady(
+                "Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）"
+                + (f"；草稿已备份到 {backup}" if backup else "")
+            )
 
         prev_fg = int(_user32.GetForegroundWindow())
         was_iconic = self._is_iconic()
