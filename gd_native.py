@@ -1182,7 +1182,15 @@ class NativeGemini:
         try:
             if not self._focus_window():
                 raise PageNotReady("无法把 Gemini 应用窗口切到前台以点击「文件夹」按钮")
-            chip_name, chip = self._find_folder_chip()
+            # 刚切到任务模式时 folder-chip 可能还没渲染进 UIA 树：轮询等待最多 10 秒
+            chip = None
+            chip_name = ""
+            chip_deadline = time.monotonic() + 10.0
+            while time.monotonic() < chip_deadline:
+                chip_name, chip = self._find_folder_chip()
+                if chip is not None:
+                    break
+                time.sleep(0.3)
             if chip is None:
                 raise PageNotReady("任务模式下找不到「文件夹」按钮（folder-chip）")
             self._mouse_click_element(chip)
