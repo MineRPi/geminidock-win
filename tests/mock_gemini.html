@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Mock Gemini</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; }
+  #conversation { min-height: 40px; }
+  model-response { display: block; margin: 8px 0; padding: 8px; border: 1px solid #ddd; }
+  .ql-editor { min-height: 28px; border: 1px solid #bbb; padding: 6px; }
+  pre { background: #f4f4f4; padding: 8px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  var path = location.pathname;
+
+  function renderLogin() {
+    document.getElementById('app').innerHTML =
+      '<h1>Sign in</h1><a href="https://accounts.google.com/ServiceLogin?continue=mock">登录</a>';
+  }
+
+  if (path.indexOf('/noauth') === 0) {
+    renderLogin();
+    return;
+  }
+
+  // ---------- 应用页面 ----------
+  var convId = '';
+  var m = path.match(/^\/app\/([A-Za-z0-9_-]+)/);
+  if (m) convId = m[1];
+  if (convId.indexOf('missing') === 0) {
+    history.replaceState({}, '', '/app');
+    convId = '';
+  }
+
+  var app = document.getElementById('app');
+  app.innerHTML =
+    '<header><h1>Gemini (mock)</h1></header>' +
+    '<main>' +
+    '  <div id="conversation"></div>' +
+    '  <div id="composer-wrap">' +
+    '    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" aria-label="输入提示"></div></rich-textarea>' +
+    '    <button class="send-button" aria-label="发送" aria-disabled="true" disabled><mat-icon fonticon="send">send</mat-icon></button>' +
+    '    <button class="upload-btn" aria-label="上传文件">+</button>' +
+    '    <input type="file" multiple style="display:none">' +
+    '  </div>' +
+    '</main>';
+
+  var conv = document.getElementById('conversation');
+  var editor = app.querySelector('.ql-editor');
+  var sendBtn = app.querySelector('button.send-button');
+
+  function staticAnswer(text) {
+    var host = document.createElement('model-response');
+    var mc = document.createElement('message-content');
+    mc.className = 'markdown';
+    var body = document.createElement('div');
+    body.className = 'markdown-body';
+    body.textContent = text;
+    mc.appendChild(body);
+    host.appendChild(mc);
+    return host;
+  }
+
+  if (convId === 'mockconv777') {
+    conv.appendChild(staticAnswer('历史回答一：先前的分析结论。'));
+    conv.appendChild(staticAnswer('历史回答二：先前的实现代码说明。'));
+  }
+
+  editor.addEventListener('input', function () {
+    var empty = !(editor.innerText || '').trim();
+    if (empty) {
+      sendBtn.setAttribute('aria-disabled', 'true');
+      sendBtn.disabled = true;
+    } else {
+      sendBtn.setAttribute('aria-disabled', 'false');
+      sendBtn.removeAttribute('disabled');
+    }
+  });
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c];
+    });
+  }
+
+  function finalHtml(prompt, attachCount) {
+    var summary = prompt.replace(/\s+/g, ' ').slice(0, 36);
+    return (
+      '<p>好的，已完成。任务摘要：' + escapeHtml(summary) + (attachCount ? '（含附件 ' + attachCount + ' 个）' : '') + '</p>' +
+      '<p>下面是代码：</p>' +
+      '<pre data-lang="python"><code>def hello():\n    return "world"\n\nprint(hello())</code></pre>' +
+      '<p>最后一行结尾。</p>'
+    );
+  }
+
+  function plainText(prompt) {
+    var summary = prompt.replace(/\s+/g, ' ').slice(0, 36);
+    return '好的，已完成。任务摘要：' + summary + '\n\n下面是代码：\n[[CODE]]\n\n最后一行结尾。';
+  }
+
+  var generating = false;
+  sendBtn.addEventListener('click', function () {
+    if (generating) return;
+    var text = (editor.innerText || '').trim();
+    if (!text) return;
+    var attachCount = 0;
+    var fileInput = app.querySelector('input[type="file"]');
+    if (fileInput && fileInput.files && fileInput.files.length) attachCount = fileInput.files.length;
+
+    // 清空输入框
+    editor.innerHTML = '';
+    sendBtn.setAttribute('aria-label', '停止回答');
+    sendBtn.querySelector('mat-icon').setAttribute('fonticon', 'stop');
+    sendBtn.setAttribute('aria-disabled', 'false');
+    sendBtn.removeAttribute('disabled');
+    generating = true;
+
+    if (location.pathname.indexOf('/app/') !== 0) {
+      history.pushState({}, '', '/app/mockconv777');
+    }
+
+    var host = document.createElement('model-response');
+    var mc = document.createElement('message-content');
+    mc.className = 'markdown';
+    var body = document.createElement('div');
+    body.className = 'markdown-body';
+    mc.appendChild(body);
+    host.appendChild(mc);
+    conv.appendChild(host);
+
+    var slow = text.indexOf('SLOW') >= 0;
+    var durationMs = slow ? 45000 : 700;
+    var plain = plainText(text);
+    var startedAt = performance.now();
+
+    var timer = setInterval(function () {
+      var frac = Math.min(1, (performance.now() - startedAt) / durationMs);
+      if (frac < 1) {
+        body.textContent = plain.slice(0, Math.max(1, Math.floor(plain.length * frac)));
+        return;
+      }
+      clearInterval(timer);
+      // 定稿：结构化 DOM，含代码块与一个需要被剔除的"复制"按钮
+      body.innerHTML = finalHtml(text, attachCount);
+      var noise = document.createElement('button');
+      noise.textContent = '复制';
+      mc.appendChild(noise);
+      generating = false;
+      sendBtn.setAttribute('aria-label', '发送');
+      sendBtn.querySelector('mat-icon').setAttribute('fonticon', 'send');
+      sendBtn.setAttribute('aria-disabled', 'true');
+      sendBtn.disabled = true;
+    }, 90);
+  });
+})();
+</script>
+</body>
+</html>

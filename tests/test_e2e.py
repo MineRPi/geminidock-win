@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""端到端测试：用 mock Gemini 页面 + 无头 Chrome 验证 GeminiDock-Win 全链路。
+
+覆盖：dispatch 派发、Markdown 代码块提取、附件上传、续聊追问、超时部分落盘、
+未登录报错、check 自检、MCP stdio 协议（initialize / tools/list / status / dispatch）。
+运行：python tests/test_e2e.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+MOCK_HTML = (ROOT / "tests" / "mock_gemini.html").read_text(encoding="utf-8")
+LOGIN_HTML = "<!doctype html><meta charset='utf-8'><h1>Sign in</h1><a href='https://accounts.google.com/ServiceLogin'>登录</a>"
+
+FAILURES: list[str] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    mark = "PASS" if cond else "FAIL"
+    print(f"  [{mark}] {name}" + (f" — {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILURES.append(name)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # 静音
+        pass
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path.startswith("/noauth"):
+            body = LOGIN_HTML
+        elif path == "/" or path == "/app" or path.startswith("/app/"):
+            body = MOCK_HTML
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def start_server() -> tuple[ThreadingHTTPServer, int]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def make_env(tmp: Path, base_url: str, port: int) -> dict:
+    env = os.environ.copy()
+    env.update(
+        {
+            "GEMINIDOCK_BASE_URL": base_url,
+            "GEMINIDOCK_PORT": str(port),
+            "GEMINIDOCK_STATE_DIR": str(tmp / "state"),
+            "GEMINIDOCK_PROFILE_DIR": str(tmp / "profile"),
+            "GEMINIDOCK_HEADFUL": "0",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    return env
+
+
+def run_cli(env: dict, args: list[str], timeout: float = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "geminidock.py"), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def main() -> int:
+    srv, port = start_server()
+    base = f"http://127.0.0.1:{port}"
+    tmp = Path(tempfile.mkdtemp(prefix="gd-e2e-"))
+    env = make_env(tmp, base, 19555)
+    project = tmp / "proj"
+    project.mkdir()
+    print(f"mock server: {base}  tmp: {tmp}")
+
+    try:
+        # ---------- 1. check ----------
+        print("\n[1] check 自检")
+        r = run_cli(env, ["check"])
+        check("check 退出码 0", r.returncode == 0, r.stdout + r.stderr)
+        check("check 报告已登录", "已登录" in r.stdout, r.stdout)
+
+        # ---------- 2. dispatch ----------
+        print("\n[2] dispatch 派发")
+        brief = project / "brief.md"
+        brief.write_text("请写一个 hello world 的 Python 函数。\n包含注释。\n", encoding="utf-8")
+        t0 = time.monotonic()
+        r = run_cli(env, ["--dir", str(project), "--brief", str(brief), "--timeout", "1", "--poll", "0.3"])
+        dur = time.monotonic() - t0
+        check("dispatch 退出码 0", r.returncode == 0, r.stderr[-800:])
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        result_path = Path(lines[-1]) if lines else Path("")
+        check("stdout 末行为 result.md 路径", result_path.is_file() and result_path.name == "result.md", r.stdout)
+        text = result_path.read_text(encoding="utf-8") if result_path.is_file() else ""
+        check("result.md 末行 DONE", text.strip().splitlines()[-1].strip() == "DONE" if text.strip() else False, text[-200:])
+        check("包含代码块围栏 ```python", "```python" in text, text)
+        check("代码内容完整", 'print(hello())' in text, text)
+        check("提取到回答正文", "好的，已完成" in text, text)
+        check("剔除了'复制'按钮噪声", "复制" not in text, text)
+        task_dir = result_path.parent
+        task_id = task_dir.name
+        check("brief/prompt 已归档", (task_dir / "brief.md").is_file() and (task_dir / "prompt.md").is_file())
+        prompt_sent = (task_dir / "prompt.md").read_text(encoding="utf-8")
+        check("提示词内联了任务书", "请写一个 hello world 的 Python 函数" in prompt_sent)
+        meta = json.loads((tmp / "state" / "tasks" / f"{task_id}.json").read_text(encoding="utf-8"))
+        check("任务元数据完成", meta.get("status") == "completed" and meta.get("conv_id") == "mockconv777", str(meta))
+        print(f"     dispatch 用时 {dur:.1f}s")
+
+        # ---------- 3. 状态与 MCP status ----------
+        print("\n[3] status 命令")
+        r = run_cli(env, ["status"])
+        check("status 退出码 0 且列出任务", r.returncode == 0 and task_id in r.stdout, r.stdout + r.stderr)
+        r = run_cli(env, ["status", "--json"])
+        try:
+            data = json.loads(r.stdout)
+            check("status --json 可解析", any(x.get("task_id") == task_id for x in data.get("recent", [])), r.stdout[:300])
+        except Exception as exc:
+            check("status --json 可解析", False, str(exc))
+
+        # ---------- 4. followup ----------
+        print("\n[4] followup 续聊追问")
+        fbrief = project / "followup.md"
+        fbrief.write_text("请再补充一个单元测试示例。\n", encoding="utf-8")
+        r = run_cli(env, ["--dir", str(project), "--conv-id", "mockconv777", "--brief", str(fbrief), "--timeout", "1", "--poll", "0.3"])
+        check("followup 退出码 0", r.returncode == 0, r.stderr[-800:])
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        fpath = Path(lines[-1]) if lines else Path("")
+        ftext = fpath.read_text(encoding="utf-8") if fpath.is_file() else ""
+        check("followup 得到的是新回答而非历史回答", "好的，已完成" in ftext and "历史回答二" not in ftext, ftext[:300])
+        check("followup result.md 末行 DONE", ftext.strip().endswith("DONE"), ftext[-120:])
+        check("followup 写到了新任务目录", fpath.parent != task_dir and fpath.is_file())
+
+        # ---------- 5. 附件 ----------
+        print("\n[5] 附件上传")
+        att = tmp / "spec.txt"
+        att.write_text("附件正文", encoding="utf-8")
+        abrief = project / "brief-attach.md"
+        abrief.write_text("结合附件回答。\n", encoding="utf-8")
+        r = run_cli(env, ["--dir", str(project), "--brief", str(abrief), "--attach", str(att), "--timeout", "1", "--poll", "0.3"])
+        check("带附件派发退出码 0", r.returncode == 0, r.stderr[-800:])
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        apath = Path(lines[-1]) if lines else Path("")
+        atext = apath.read_text(encoding="utf-8") if apath.is_file() else ""
+        check("页面收到了 1 个附件", "含附件 1 个" in atext, atext[:300])
+
+        # ---------- 6. 超时 ----------
+        print("\n[6] 超时路径")
+        sbrief = project / "brief-slow.md"
+        sbrief.write_text("SLOW 这个任务故意很慢。\n", encoding="utf-8")
+        r = run_cli(env, ["--dir", str(project), "--brief", str(sbrief), "--timeout", "0.08", "--poll", "0.3"])
+        check("超时退出码 124", r.returncode == 124, f"rc={r.returncode} {r.stderr[-500:]}")
+        timeout_dirs = [d for d in (project / ".gemini-task").iterdir() if d.name.startswith("20") and (d / "brief.md").read_text(encoding="utf-8").startswith("SLOW")]
+        check("超时任务目录存在部分 result.md 且无 DONE", bool(timeout_dirs) and (timeout_dirs[0] / "result.md").is_file() and "DONE" not in (timeout_dirs[0] / "result.md").read_text(encoding="utf-8"))
+        tmeta = json.loads((tmp / "state" / "tasks" / f"{timeout_dirs[0].name}.json").read_text(encoding="utf-8"))
+        check("超时元数据 status=timeout exit_code=124", tmeta.get("status") == "timeout" and tmeta.get("exit_code") == 124, str(tmeta))
+
+        # ---------- 7. 未登录 ----------
+        print("\n[7] 未登录路径")
+        env2 = make_env(tmp / "noauth", f"{base}/noauth", 19556)
+        r = run_cli(env2, ["--dir", str(project), "--brief", str(brief), "--timeout", "0.5"])
+        check("未登录退出码 11", r.returncode == 11, f"rc={r.returncode} {r.stderr[-400:]}")
+        check("提示 geminidock login", "geminidock login" in (r.stderr + r.stdout), r.stderr[-300:])
+        run_cli(env2, ["close"])
+        shutil.rmtree(tmp / "noauth", ignore_errors=True)
+
+        # ---------- 8. 参数错误 ----------
+        print("\n[8] 参数错误")
+        r = run_cli(env, ["--dir", str(tmp / "not-exist"), "--brief", str(brief)])
+        check("目录不存在退出码 2", r.returncode == 2, f"rc={r.returncode}")
+        r = run_cli(env, [])
+        check("缺参数退出码 2", r.returncode == 2, f"rc={r.returncode}")
+
+        # ---------- 9. MCP stdio ----------
+        print("\n[9] MCP stdio 协议")
+        mcp_env = dict(env)
+        mcp_env["GEMINIDOCK_BIN"] = str(ROOT / "geminidock.py")
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "mcp_server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=mcp_env,
+        )
+
+        def send(obj: dict) -> None:
+            proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+        def recv() -> dict:
+            line = proc.stdout.readline()
+            return json.loads(line) if line.strip() else {}
+
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        r1 = recv()
+        check("initialize 返回协议版本", r1.get("result", {}).get("protocolVersion") == "2024-11-05", str(r1))
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        r2 = recv()
+        names = [t["name"] for t in r2.get("result", {}).get("tools", [])]
+        check("tools/list 含 dispatch/followup/status", names == ["dispatch", "followup", "status"], str(names))
+        send({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        check("ping 立即返回", recv().get("id") == 3)
+
+        # dispatch：同步等待直至完成
+        mbrief = "MCP 派发测试：给出三点建议。"
+        send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(project), "brief_text": mbrief, "timeout_min": 1, "wait_seconds": 40}}})
+        r4 = recv()
+        payload_text = r4.get("result", {}).get("content", [{}])[0].get("text", "{}")
+        try:
+            payload = json.loads(payload_text)
+        except Exception:
+            payload = {}
+        check("MCP dispatch 返回 done", payload.get("status") == "done", payload_text[:400])
+        check("MCP dispatch 带 conv_id 与 result", payload.get("conv_id") == "mockconv777" and "好的，已完成" in payload.get("result", ""), payload_text[:400])
+        mcp_task = payload.get("task_id", "")
+
+        # status(task_id=...)
+        send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "status", "arguments": {"task_id": mcp_task}}})
+        r5 = recv()
+        st = json.loads(r5.get("result", {}).get("content", [{}])[0].get("text", "{}"))
+        check("MCP status(task_id) 查到任务", st.get("task_id") == mcp_task and st.get("status") == "completed", str(st)[:300])
+
+        # background dispatch → running → status 可查
+        send({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(project), "brief_text": "后台任务测试", "timeout_min": 1, "background": True}}})
+        r6 = recv()
+        bg = json.loads(r6.get("result", {}).get("content", [{}])[0].get("text", "{}"))
+        check("MCP background 返回 running 或 done", bg.get("status") in ("running", "done"), str(bg)[:300])
+        if bg.get("status") == "running":
+            check("running 返回 pid/task_id", bool(bg.get("pid")) and bg.get("task_id", "") != "", str(bg)[:300])
+            # status(all=true) 仍能立即响应
+            send({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "status", "arguments": {"all": True}}})
+            r7 = recv()
+            st7 = r7.get("result", {}).get("content", [{}])[0].get("text", "")
+            check("后台运行期间 status 立即响应", ("正在运行的任务" in st7 or "最近任务记录" in st7) and "任务记录" in st7, str(r7)[:200])
+        proc.stdin.close()
+        proc.wait(timeout=20)
+
+        print("\n================ 汇总 ================")
+        if FAILURES:
+            print(f"失败 {len(FAILURES)} 项：")
+            for f in FAILURES:
+                print("  -", f)
+            return 1
+        print("全部通过 ✔")
+        return 0
+    finally:
+        for p in (19555, 19556):
+            with subprocess.Popen([sys.executable, str(ROOT / "geminidock.py"), "close"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as _:
+                pass
+        srv.shutdown()
+        time.sleep(0.5)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

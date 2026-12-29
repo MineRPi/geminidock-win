@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.gemini-task/
+_live*/
+test_out.txt
+_final_test.txt
+*.log

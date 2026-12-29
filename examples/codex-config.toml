@@ -1,0 +1,5 @@
+# ~/.codex/config.toml（路径按实际安装位置修改）
+[mcp_servers.geminidock-win]
+command = "python"
+args = ["C:/path/to/geminidock-win/mcp_server.py"]
+startup_timeout_sec = 30
