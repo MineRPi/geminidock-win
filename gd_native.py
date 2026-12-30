@@ -2274,6 +2274,298 @@ class NativeGemini:
             p.unlink()
         return txt
 
+    def resume_task_conversation(self, fingerprint: str, mount_path: str, *, title: str = "", timeout: float = 20.0, log=None) -> None:
+        """任务模式追问：优先在上一轮任务对话里原地续聊（同一对话上下文连续，无需新开对话）。
+
+        条件：当前（或按标题切回的）对话能校验到上一轮任务指纹、仍处于任务模式、已连接文件夹可附加。
+        任一不满足抛异常（ConvLost / PageNotReady），由调用方回退「新开任务对话 + 上一轮 result.md 作为上下文」。
+        """
+        say = log or (lambda *_: None)
+        if title:
+            try:
+                if self._title_stem() != title and title in self.sidebar_conversations():
+                    if self._switch_conversation_bg(title, timeout=min(8.0, timeout)):
+                        say(f"已切回上一轮任务对话「{title}」")
+            except Exception:
+                pass
+        # 校验当前对话确实是上一轮任务对话（指纹出现在其提示词里，且其后有 Gemini 回答）
+        self.verify_fingerprint(fingerprint, timeout=min(10.0, timeout))
+        if not self.is_task_mode():
+            say("上一轮任务对话当前不是任务模式，切回任务模式…")
+            self.enter_task_mode()
+        if not self.folder_attached(mount_path):
+            say(f"上一轮任务对话里文件夹已不在附加状态，重新附加 {mount_path} …")
+            self.attach_folder(mount_path, timeout=min(15.0, timeout))
+        else:
+            say("上一轮任务对话仍保持任务模式与文件夹附加，可原地追问")
+
+    @staticmethod
+    def _gemini_dialogs() -> set[int]:
+        """当前可见的 Gemini 进程顶层对话框（#32770，例如系统「选择文件夹」/提示框）HWND 集合。"""
+        out: set[int] = set()
+        pids = _app_pids()
+        if _user32 is None or not pids:
+            return out
+
+        def _cb(hwnd, _lp):
+            try:
+                if not _user32.IsWindowVisible(hwnd):
+                    return True
+                pid = wt.DWORD()
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value not in pids:
+                    return True
+                cls = ctypes.create_unicode_buffer(64)
+                _user32.GetClassNameW(hwnd, cls, 64)
+                if cls.value == "#32770":
+                    out.add(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+        return out
+
+    def _dialog_elements(self, dlg_hwnd: int):
+        """在系统文件对话框里找控件：确认按钮（AutomationId=1）、文件夹名输入框（1152）、取消按钮（2）。"""
+        ok_btn = None
+        folder_edit = None
+        cancel_btn = None
+        try:
+            root = self.uia.ElementFromHandle(dlg_hwnd)
+            arr = root.FindAll(self.UIA.TreeScope_Descendants, self.uia.CreateTrueCondition())
+            for i in range(arr.Length):
+                e = arr.GetElement(i)
+                try:
+                    ct = int(e.CurrentControlType)
+                    aid = (e.CurrentAutomationId or "").strip()
+                    nm = (e.CurrentName or "").strip()
+                    if ct == 50000 and (aid == "1" or nm in ("选择文件夹", "Select Folder", "选择文件夹(&S)", "Select Folder(&S)")):
+                        ok_btn = e
+                    elif ct == 50000 and aid == "2":
+                        cancel_btn = e
+                    elif ct == 50004 and aid == "1152":
+                        folder_edit = e
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return ok_btn, folder_edit, cancel_btn
+
+    def _dialog_text(self, dlg_hwnd: int) -> str:
+        """读取对话框里的提示文字（用于诊断「文件夹名无效」之类的错误框）。"""
+        texts: list[str] = []
+        try:
+            root = self.uia.ElementFromHandle(dlg_hwnd)
+            arr = root.FindAll(self.UIA.TreeScope_Subtree, self.uia.CreateTrueCondition())
+            for i in range(arr.Length):
+                e = arr.GetElement(i)
+                try:
+                    nm = (e.CurrentName or "").strip()
+                    if nm and int(e.CurrentControlType) in (50020, 50025, 50029, 50030):
+                        texts.append(nm)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return " | ".join(list(dict.fromkeys(texts)))[:300]
+
+    def _dismiss_message_box(self, dlg_hwnd: int) -> None:
+        """点掉一个提示框（确定 / OK）。"""
+        try:
+            root = self.uia.ElementFromHandle(dlg_hwnd)
+            arr = root.FindAll(self.UIA.TreeScope_Descendants, self.uia.CreateTrueCondition())
+            for i in range(arr.Length):
+                e = arr.GetElement(i)
+                try:
+                    nm = (e.CurrentName or "").strip()
+                    if int(e.CurrentControlType) == 50000 and nm in ("确定", "OK", "确认"):
+                        e.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+                        return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _cancel_dialog(self, dlg_hwnd: int) -> None:
+        """尽力关闭对话框（取消按钮 → WM_CLOSE）。"""
+        try:
+            _ok, _edit, cancel = self._dialog_elements(dlg_hwnd)
+            if cancel is not None and cancel.CurrentIsEnabled:
+                cancel.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+                time.sleep(0.4)
+                if not _user32.IsWindow(dlg_hwnd) or not _user32.IsWindowVisible(dlg_hwnd):
+                    return
+        except Exception:
+            pass
+        with contextlib.suppress(Exception):
+            _user32.PostMessageW(dlg_hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.3)
+
+    def _drive_folder_dialog(self, dlg_hwnd: int, target_dir: str, *, say=None) -> None:
+        """把系统「选择文件夹」对话框导航到 target_dir 并确认。
+
+        该对话框的「文件夹:」输入框不接受完整路径（会提示「文件夹名无效」），
+        因此走地址栏：Alt+D → 全选 → 输入路径 → 回车导航 → 点「选择文件夹」。
+        """
+        say = say or (lambda *_: None)
+        path = os.path.normpath(target_dir)
+        restore_foreground(dlg_hwnd)
+        time.sleep(0.35)
+        navigated = False
+        for attempt in range(2):
+            _send_inputs([_key(VK_MENU), _key(ord("D")), _key(ord("D"), 0, KEYEVENTF_KEYUP), _key(VK_MENU, 0, KEYEVENTF_KEYUP)])
+            time.sleep(0.35)
+            _ctrl_key(VK_A)
+            time.sleep(0.1)
+            _type_text(path)
+            time.sleep(0.35)
+            _tap(VK_RETURN)
+            time.sleep(1.3)
+            if not _user32.IsWindow(dlg_hwnd) or not _user32.IsWindowVisible(dlg_hwnd):
+                raise PageNotReady("选择文件夹对话框在输入路径后意外关闭")
+            # 弹出了错误提示框？
+            for h in self._gemini_dialogs():
+                if h != dlg_hwnd:
+                    msg = self._dialog_text(h)
+                    self._dismiss_message_box(h)
+                    time.sleep(0.5)
+                    raise PageNotReady(f"文件夹选择对话框拒绝了路径 {path}：{msg or '未知提示'}")
+            _ok, folder_edit, _cancel = self._dialog_elements(dlg_hwnd)
+            if folder_edit is None:
+                continue
+            try:
+                vp = folder_edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+                val = (vp.CurrentValue or "").strip()
+            except Exception:
+                val = ""
+            if os.path.normcase(os.path.basename(os.path.normpath(val or ""))) == os.path.normcase(os.path.basename(path)):
+                navigated = True
+                break
+        if not navigated:
+            raise PageNotReady(f"无法在文件夹选择对话框里导航到 {path}（地址栏输入未生效）")
+        say(f"对话框已导航到 {path}，点击「选择文件夹」…")
+        ok_btn, _edit, _cancel = self._dialog_elements(dlg_hwnd)
+        if ok_btn is None or not ok_btn.CurrentIsEnabled:
+            raise PageNotReady("文件夹选择对话框里找不到可用的「选择文件夹」按钮")
+        try:
+            ok_btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+        except Exception as exc:
+            raise PageNotReady(f"点击「选择文件夹」失败：{exc}") from exc
+        end = time.monotonic() + 8.0
+        while time.monotonic() < end:
+            time.sleep(0.3)
+            if not _user32.IsWindow(dlg_hwnd) or not _user32.IsWindowVisible(dlg_hwnd):
+                return
+            for h in self._gemini_dialogs():
+                if h != dlg_hwnd:
+                    msg = self._dialog_text(h)
+                    self._dismiss_message_box(h)
+                    raise PageNotReady(f"选择文件夹失败：{msg or '出现未知提示框'}")
+        raise PageNotReady("点击「选择文件夹」后对话框仍未关闭")
+
+    def connect_folder_ui(self, target_dir: str, *, timeout: float = 90.0, log=None) -> None:
+        """自动化「任务模式 → 文件夹 → 添加新文件夹 → 系统选择文件夹对话框」，把 target_dir 加入已连接文件夹。
+
+        成功后 connected_folders.json 的 mounted 列表会包含该目录（后续任务/派发可直接解析挂载点）。
+        失败抛 PageNotReady，调用方保留手动授权指引回退。
+        """
+        say = log or (lambda *_: None)
+        want = os.path.normcase(os.path.normpath(os.path.realpath(target_dir)))
+        existing = {os.path.normcase(os.path.normpath(os.path.realpath(m))) for m in connected_mounts()}
+        if want in existing:
+            return
+        deadline = time.monotonic() + max(30.0, timeout)
+        with self._temporarily_visible():
+            # 1) 需要任务模式的对话（folder-chip 只在任务模式出现）
+            chip = None
+            for _ in range(10):
+                _n, chip = self._find_folder_chip()
+                if chip is not None:
+                    break
+                time.sleep(0.4)
+            if chip is None:
+                say("切到新对话并进入任务模式（用于打开文件夹选择器）…")
+                self.new_chat(timeout=min(30.0, max(8.0, deadline - time.monotonic())))
+                self.enter_task_mode()
+                wait_end = min(deadline, time.monotonic() + 12.0)
+                while time.monotonic() < wait_end:
+                    _n, chip = self._find_folder_chip()
+                    if chip is not None:
+                        break
+                    time.sleep(0.3)
+            if chip is None:
+                raise PageNotReady("任务模式下找不到「文件夹」按钮（folder-chip），无法打开文件夹选择器")
+            # 2) 打开文件夹菜单 → 点「添加新文件夹」
+            dialogs_before = self._gemini_dialogs()
+            add_btn = None
+            for attempt in range(2):
+                if attempt == 0:
+                    self._bg_click_element(chip)
+                else:
+                    if not self._focus_window():
+                        break
+                    self._mouse_click_element(chip)
+                popup_end = time.monotonic() + 4.0
+                while time.monotonic() < popup_end and add_btn is None:
+                    time.sleep(0.25)
+                    for nm, e in self._buttons():
+                        try:
+                            cl = e.CurrentClassName or ""
+                        except Exception:
+                            cl = ""
+                        if "add-folder" in cl or nm.strip() in ("添加新文件夹", "添加文件夹", "Add new folder", "Add folder"):
+                            add_btn = e
+                            break
+                if add_btn is not None:
+                    break
+            if add_btn is None:
+                raise PageNotReady("文件夹菜单里找不到「添加新文件夹」入口")
+            clicked = False
+            try:
+                add_btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+                clicked = True
+            except Exception:
+                clicked = self._bg_click_element(add_btn)
+            if not clicked:
+                raise PageNotReady("点击「添加新文件夹」失败")
+            self._guard_fg()
+            # 3) 等系统「选择文件夹」对话框出现
+            dlg = 0
+            wait_end = min(deadline, time.monotonic() + 10.0)
+            while time.monotonic() < wait_end:
+                cands = self._gemini_dialogs() - dialogs_before
+                if cands:
+                    # 选择真正的文件对话框（含确认按钮/AutomationId=1），跳过可能的提示框
+                    for h in cands:
+                        ok_btn, folder_edit, _cancel = self._dialog_elements(h)
+                        if ok_btn is not None or folder_edit is not None:
+                            dlg = h
+                            break
+                    if dlg:
+                        break
+                time.sleep(0.3)
+            if not dlg:
+                raise PageNotReady("点击「添加新文件夹」后没有检测到系统文件夹选择对话框")
+            try:
+                self._drive_folder_dialog(dlg, os.path.normpath(target_dir), say=say)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self._cancel_dialog(dlg)
+                raise
+            # 4) 等 connected_folders.json 记录目标目录
+            ok = False
+            wait_end = min(deadline, time.monotonic() + 15.0)
+            while time.monotonic() < wait_end:
+                mounts = {os.path.normcase(os.path.normpath(os.path.realpath(m))) for m in connected_mounts()}
+                if want in mounts:
+                    ok = True
+                    break
+                time.sleep(0.4)
+            if not ok:
+                raise PageNotReady(f"已选择文件夹 {target_dir}，但应用没有把它加入已连接文件夹列表（可能还需在应用里确认）")
+            say(f"已连接文件夹：{target_dir}")
+
     def setup_task_chat(self, mount_path: str) -> None:
         """新对话 → 任务模式 → 附加已连接文件夹（期间临时恢复可见，避免最小化冻结 UIA 状态）。"""
         with self._temporarily_visible():

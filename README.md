@@ -99,7 +99,7 @@ python geminidock.py version
 # —— 对齐原版的目录 / 会话 / 诊断命令（Windows 语义见下） ——
 python geminidock.py resolve-mount --dir "D:\my-project" [--json]   # 解析目录属于哪个已连接文件夹（exact/parent/unconnected）
 python geminidock.py setup-roots [目录 ...]                          # 校验父目录是否已连接；不带参数则列出已连接目录
-python geminidock.py connect-folder --dir "D:\my-projects"          # 已连接则直接通过；未连接给出应用内手动授权步骤（不自动操作系统对话框）
+python geminidock.py connect-folder --dir "D:\my-projects"          # 已连接直接通过；未连接自动驱动应用「添加新文件夹」与系统选择文件夹对话框（失败回退手动步骤）
 python geminidock.py dump                                           # 状态/最近任务/原生应用信息 JSON
 python geminidock.py conv-health --conv-id <id> [--json]            # 检查 conv_id 是否可续聊；不健康退出 18
 python geminidock.py conv-activity --conv-id <id>                   # 当前任务活动快照 JSON
@@ -111,7 +111,7 @@ python geminidock.py pool-free --dir <项目目录> [--json]             # 目�
 python geminidock.py prepare-pool --dir <父目录> [--count N]         # 校验目录已连接并提示无需预建槽位（--count 忽略）
 ```
 
-> **Windows 适配语义**：`pool-*` / `prepare-pool` 保留原版命令方便迁移，但 Windows 版是单窗口「每次派发新建对话」模型，不维护持久会话池；`connect-folder` 不能自动操作系统文件夹选择框，会给出应用内手动连接步骤；`--conv-title` / `rename-conv` 会真实修改应用左侧栏的对话标题（通过「更多选项 → 重命名」对话框，需要窗口短暂显示），`--line` / `--app-tag` 只写入任务元数据。
+> **Windows 适配语义**：`pool-*` / `prepare-pool` 保留原版命令方便迁移，但 Windows 版是单窗口「每次派发新建对话」模型，不维护持久会话池；`connect-folder` 默认自动驱动应用内「任务 → 文件夹 → 添加新文件夹」与系统「选择文件夹」对话框（Alt+D 地址栏导航），自动失败时回退为手动授权步骤（退出码 13）；`--conv-title` / `rename-conv` 会真实修改应用左侧栏的对话标题（通过「更多选项 → 重命名」对话框，需要窗口短暂显示），`--line` / `--app-tag` 只写入任务元数据。
 
 ### 安装、卸载与宿主接入脚本
 
@@ -138,6 +138,11 @@ python geminidock.py models         # 先看可选：自动 / Helium / Neon / Ca
 - 若桌面处于**锁屏**状态，界面可能不刷新导致切换校验失败（会明确报错提示解锁后重试）。
 - **Neon 较慢**：实测同一环境下默认模型 10–50 秒出结果，Neon 首次回答约 5–6 分钟（深度思考）；用默认 15 分钟超时即可，临时调小 `--timeout`（如 2 分钟）可能被截断。
 - 未传 `--model` 时可设环境变量 `GEMINIDOCK_MODEL` 作为默认值。
+
+### 任务模式追问与 connect-folder 自动连接（v0.10.0）
+
+- **任务模式追问原地续聊**：`--conv-id app-<task_id>` 追问任务模式任务时，优先在**同一对话**里继续：先按任务指纹确认当前/按标题切回的对话就是上一轮任务对话，确认仍在任务模式，必要时重新附加已连接文件夹，然后发送新一轮任务书（提示词写明「沿用本对话上下文」并指向上一轮 `result.md`）。任一条件不满足（切走了/会话被删/文件夹附不上）自动回退为「新开任务对话 + 上一轮 `result.md` 作为上下文」，不会失败；元数据记录 `followup_inplace: true/false`。
+- **`connect-folder` 自动连接**：目标目录未连接时，自动切到新对话的任务模式 → 打开「文件夹」→ 点「添加新文件夹」→ 在系统「选择文件夹」对话框里用地址栏（Alt+D）导航到目标目录 → 点「选择文件夹」，并等待 `connected_folders.json` 出现该目录；成功后打印 `目录已连接 … (mode=exact, mount=…)`。任何一步失败都会关闭残留对话框并回退到原有手动授权步骤（退出码 13）。
 
 ### 长任务自愈、交回自检与防重派（v0.9.0）
 
@@ -290,7 +295,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 - 依赖应用的经典 Angular 界面文案（「发起新对话」「任务」「文件夹」「描述任务」「为 Gemini 输入提示」「发送」「停止回答」「Gemini 说」）；若应用换成新版 React 界面或改文案，需要更新 `gd_native.py`。先用 `python geminidock.py check --backend native` 确认。
 - 零弹窗纯后台依赖 UIA `ValuePattern.SetValue` / `Invoke` / `PostMessage` 后台点击；某一步不响应时会自动回退旧的前台方案（行为同 v0.7：窗口短暂前置、真实鼠标点击）。若频繁回退，可设 `GEMINIDOCK_NATIVE_FOREGROUND=1` 固定旧行为并附日志排查。
 - 不支持 `--attach`（会警告并继续）。`--model` 支持 自动 / Helium / Neon / Carbon，见第 3 节「模型切换」；对话模式的「思考等级」子菜单未支持。
-- 原版高级能力中暂未实现：`pool` 多槽并发复用（Windows 单窗口模型，当前为单槽就绪语义；任务模式追问也因此改为新开任务对话）、`connect-folder` 自动操作 Windows 文件夹选择框、可选 Colab GPU / `desktop-commander` 扩展。长任务自愈（v0.9.0）在派发/追问开始前执行重启判断；任务进行中若应用被关闭/崩溃会立即中止（不强行拉起），不会中断当前任务做盘中重启。
+- 原版高级能力中暂未实现：`pool` 多槽并发复用（Windows 单窗口模型，当前为单槽就绪语义）、可选 Colab GPU / `desktop-commander` 扩展。长任务自愈（v0.9.0）在派发/追问开始前执行重启判断；任务进行中若应用被关闭/崩溃会立即中止（不强行拉起），不会中断当前任务做盘中重启。
 - 自动重启会重新启动 `Gemini.exe`：新窗口会短暂出现并压回最小化，随后把被抢的前台还给原窗口；若应用重启后恢复了上次会话的残留草稿，会先备份到 `draft-backups/` 再清空。
 - 长任务自愈的「需要注意」（退出 17）为启发式检测（按钮/文案含 允许/拒绝/需要注意 等），界面大改后可能需要调整 `_detect_needs_attention`。
 - 首次使用需联网自动安装 `comtypes` 到状态目录 `pylibs`。
@@ -308,7 +313,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 python tests/test_e2e.py
 ```
 
-用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 86 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检与降级 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
+用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 89 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式（含原地续聊/新开对话两种）提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检与降级 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
 
 ## 11. 文件清单
 
