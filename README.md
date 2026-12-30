@@ -56,13 +56,13 @@ python geminidock.py --dir "D:\my-project" --brief "D:\my-project\brief.md"
 
 1. 宿主建 `<项目目录>/.gemini-task/<task_id>/`，写入 `brief.md`、`prompt.md`；
 2. 在 Gemini 应用里新建对话 → 切「任务」模式 → 在「文件夹」选择器里附加包含 `--dir` 的已连接文件夹；
-3. 键入原版风格的开场指令（`读 .gemini-task/<task_id>/brief.md 照做（工作目录 …），分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE`），回车发送；
+3. 后台写入原版风格的开场指令（`读 .gemini-task/<task_id>/brief.md 照做（工作目录 …），分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE`）并点击「发送」；
 4. Gemini（Helium 任务模型）通过 GeminiConnector 自己读项目文件、自己写 `result.md`；宿主只监控文件，见到末行 `DONE` 即完成；
 5. stdout 最后一行打印 `result.md` 绝对路径。**`result.md` 由 Gemini 写出，宿主不重写**。
 
 执行过程（native · 对话模式，`--dir` 不在任何已连接文件夹内时）：
 
-1. 新建对话（普通模式）→ 键入内联了任务书的提示词 → 回车；
+1. 新建对话（普通模式）→ 后台写入内联了任务书的提示词并点击「发送」；
 2. 等回答稳定后从 UIA 文本提取回答 → 宿主写入 `result.md` + `DONE`。
 
 执行过程（web）：后台无头 Chrome 打开 Gemini 新对话 → CDP 写入发送 → 等回答稳定 → 提取回答 → 宿主写 `result.md` + `DONE`。
@@ -139,12 +139,18 @@ python geminidock.py models         # 先看可选：自动 / Helium / Neon / Ca
 
 ### native 后端的界面行为（如实说明）
 
+- **零弹窗纯后台（默认）**：全程不把窗口切到前台、不激活、不抢焦点，不移动真实鼠标、不占用剪贴板。
+  - 若应用原本最小化，会在操作期间用 `SW_SHOWNOACTIVATE` + `SetWindowPos(HWND_BOTTOM)` 把窗口**贴到底层 z 序显示**（不开新窗口、不置顶、不遮挡你的任何窗口，只为让 Chromium 继续渲染并刷新 UIA 无障碍树）；操作结束后还原最小化。
+  - 输入提示词：UIA `ValuePattern.SetValue`（Chromium 异步生效，轮询回读校验；2400 字的长提示词约 15 秒，短提示词 <1 秒）；发送：UIA `Invoke` 点界面上的「发送」按钮。
+  - 切换「任务 / 对话」用 `TogglePattern`，选模型用 `ExpandCollapse + SelectionItem`，附加文件夹与弹出菜单用 `PostMessage` 投递后台鼠标消息（不动真实光标）。
+  - 极少数操作（如「发起新对话」）会让应用把前台抢过去，检测到后**立即把前台还给原窗口**。
+  - **边界**：贴底显示的那几秒钟，如果你的桌面在窗口区域完全无遮挡（所有窗口都最小化了），可能会在桌面最底层看到 Gemini 窗口；它不激活、不置顶、不挡其它窗口，也不会在任务栏闪现新按钮。
+  - 只有后台通道没走通时（例如应用改版导致 `SetValue` / 找不到「发送」按钮 / 菜单不弹出）才自动回退旧的前台方案；也可用环境变量 `GEMINIDOCK_NATIVE_FOREGROUND=1` 强制旧行为（窗口短暂前置 + `SendInput` 键入 + 真实鼠标点击）。
 - **新建对话会切换应用里当前的对话**（应用没有「后台新开对话」的入口），你原来停在哪个对话不受影响，之后在左侧会话列表点回去即可。
-- **键入提示词会让应用窗口短暂到前台**（Windows 下向 Electron 输入文字只能靠真实焦点 + `SendInput`，UIA `ValuePattern.SetValue` 实测不可靠）；任务模式下还用一次真实鼠标点击打开「文件夹」选择器（光标会瞬移后还原）。**不占用剪贴板**。
-- **对话模式等待回答期间窗口保持可见**（发送前若是最小化会先恢复）。原因：实测 Chromium 窗口最小化时会冻结 UIA 无障碍树刷新，读到的界面会停在发送瞬间，取不到回答。拿到回答（或超时/出错）后自动恢复：原本最小化就重新最小化，并尽量把焦点还给原前台窗口。
 - **草稿保护与备份**：输入框里有未发送草稿，或应用正在生成别的回答时，直接中止并报错；中止前会把草稿备份到 `<状态目录>\draft-backups\draft-backup-*.txt`（尽量 `0600`），不会覆盖草稿或打断生成。
 - **多账号隔离**：读取 `account_config` 当前激活账号（可用 `GEMINI_APP_RUN_USER_ALIAS` 覆盖），只使用该账号在 `connected_folders.json` 中登记的已连接目录；`resolve-mount` / 派发 / 任务书路径提示一律按此解析。
-- 等待 Gemini 写 `result.md` 期间应用可以保持最小化，不影响文件写入和宿主轮询。
+- **回答等待期间**应用窗口保持贴底显示状态但始终不抢前台；拿到回答（或超时/出错）后自动恢复：原本最小化就重新最小化，本来可见就不动它，前台被抢则还给原窗口。
+- 重命名对话（`--conv-title` / `rename-conv`）走右上角「对话操作菜单 → 重命名」对话框，同样全程后台。
 
 ## 4. 接入 MCP 宿主（Cursor / Claude Code / Codex / Antigravity）
 
@@ -209,6 +215,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 | `GEMINIDOCK_BACKEND` | `auto` | `auto` / `native` / `web` |
 | `GEMINIDOCK_NATIVE_MODE` | `auto` | native 模式：`auto` / `task` / `chat`（同 `--native-mode`） |
 | `GEMINIDOCK_NATIVE_DISABLE` | 空 | 设为 `1` 让 auto 不走 native |
+| `GEMINIDOCK_NATIVE_FOREGROUND` | 空 | 设为 `1` 关闭零弹窗纯后台通道，强制旧行为（窗口短暂前置 + `SendInput` 键入 + 真实鼠标点击） |
 | `GEMINIDOCK_MODEL` | 空 | native 未传 `--model` 时的默认模型（自动 / Helium / Neon / Carbon 或别名）；兼容原版别名 `GEMINI_APP_DEFAULT_MODEL` |
 | `GEMINI_APP_RUN_USER_ALIAS` / `GEMINIDOCK_USER_ALIAS` | 自动读 `account_config` | 显式指定 Gemini 应用账号别名（如 `user2`），严格按该账号的已连接目录隔离；`account_config` 不可读且未指定时回退全部账号 |
 | `GEMINI_APP_RUN_BIN` | 同目录 `geminidock.py` | `mcp_server.py` 调用的 CLI 路径（兼容原版变量名，`GEMINIDOCK_BIN` 优先） |
@@ -229,6 +236,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 - 任务模式每次派发/追问都**新开一个任务对话**（对话模式追问才是原地续聊）。
 - 任务模式里如果 Gemini 反问澄清而不是直接干活，`result.md` 不会出现，最终超时（退出 124）—— 任务书写清楚、别留歧义。
 - 依赖应用的经典 Angular 界面文案（「发起新对话」「任务」「文件夹」「描述任务」「为 Gemini 输入提示」「发送」「停止回答」「Gemini 说」）；若应用换成新版 React 界面或改文案，需要更新 `gd_native.py`。先用 `python geminidock.py check --backend native` 确认。
+- 零弹窗纯后台依赖 UIA `ValuePattern.SetValue` / `Invoke` / `PostMessage` 后台点击；某一步不响应时会自动回退旧的前台方案（行为同 v0.7：窗口短暂前置、真实鼠标点击）。若频繁回退，可设 `GEMINIDOCK_NATIVE_FOREGROUND=1` 固定旧行为并附日志排查。
 - 不支持 `--attach`（会警告并继续）。`--model` 支持 自动 / Helium / Neon / Carbon，见第 3 节「模型切换」；对话模式的「思考等级」子菜单未支持。
 - 原版高级能力中暂未实现：`--quality-gate` 质量门、20h 主动重启等长任务自愈、`pool` 多槽并发复用（当前为单槽就绪语义）、`connect-folder` 自动操作 Windows 文件夹选择框。
 - 首次使用需联网自动安装 `comtypes` 到状态目录 `pylibs`。
@@ -253,7 +261,7 @@ python tests/test_e2e.py
 ```
 geminidock-win/
 ├─ geminidock.py       # CLI 入口：派发/追问/check/login/status/close；后端与 native 模式选择
-├─ gd_native.py        # native 后端：Gemini.exe + UI Automation（对话模式 / 任务模式+文件夹 / SendInput 键入）
+├─ gd_native.py        # native 后端：Gemini.exe + UI Automation（对话模式 / 任务模式+文件夹 / 零弹窗纯后台）
 ├─ gd_cdp.py           # web 后端：零依赖 CDP 客户端（浏览器启动复用、最小 WebSocket、会话）
 ├─ gd_web.py           # web 后端：Gemini 网页驱动（双前端选择器、输入发送、等待、提取、断线重连）
 ├─ mcp_server.py       # stdio MCP 服务（dispatch / followup / status）

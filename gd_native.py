@@ -2,8 +2,12 @@
 
 原理：Windows UI Automation（UIA，对应 macOS 的 AXUIElement）。
   · 读取：Document 的 TextPattern 取整页文本；枚举 Button/Hyperlink 识别“发送 / 停止回答 / 发起新对话”。
-  · 输入：实测 Chromium 对 contenteditable 的 UIA ValuePattern.SetValue 异步且不可靠，
-    因此采用「窗口短暂前置 → 聚焦输入框 → SendInput Unicode 键入 → Enter 发送 → 恢复原前台窗口/最小化状态」。
+  · 零弹窗纯后台（默认）：用 SW_SHOWNOACTIVATE 把最小化窗口“贴底显示”（z 序最底层，不激活、不抢前台、
+    不动键鼠/剪贴板），让 Chromium 继续渲染并持续刷新 UIA 无障碍树；输入用 UIA ValuePattern.SetValue
+    （异步，轮询回读校验），发送/按钮走 UIA Invoke / SelectionItem / Toggle，只有悬停才出现的按钮用
+    PostMessage 投递鼠标消息。若某步把前台抢到了 Gemini 窗口，立即还给用户原窗口；结束恢复最小化。
+  · 回退：设 GEMINIDOCK_NATIVE_FOREGROUND=1 强制旧行为；或后台通道没走通时回退到旧方案
+    （窗口短暂前置 + SendInput 键入 + Enter 发送）。
   · 应用原因：Gemini.exe 启动时主动拒绝 remote-debugging-port / inspect / no-sandbox 等调试开关
     （见 app.asar src/main.js 的开关黑名单），所以 Electron 的 CDP 不可用，UIA 是唯一正路。
 
@@ -12,6 +16,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
@@ -42,6 +47,17 @@ VK_A = 0x41
 VK_DELETE = 0x2E
 SW_RESTORE = 9
 SW_MINIMIZE = 6
+SW_SHOWNOACTIVATE = 4
+HWND_BOTTOM = 1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+VK_ESCAPE = 0x1B
 
 
 # --------------------------------------------------------------------------- #
@@ -117,6 +133,91 @@ def _type_text(text: str, guard=None) -> bool:
         _send_inputs(batch)
     return True
 
+
+# --------------------------------------------------------------------------- #
+# 零弹窗纯后台的 Win32 辅助（窗口位置 / 前台归属 / 坐标转换）
+# --------------------------------------------------------------------------- #
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wt.UINT),
+        ("flags", wt.UINT),
+        ("showCmd", wt.UINT),
+        ("ptMinPosition", wt.POINT),
+        ("ptMaxPosition", wt.POINT),
+        ("rcNormalPosition", wt.RECT),
+    ]
+
+
+def _setup_win32_prototypes() -> None:
+    """为新增的 Win32 调用声明参数类型，避免 64 位下指针/坐标被截断。"""
+    if os.name != "nt" or _user32 is None:
+        return
+    with contextlib.suppress(Exception):
+        _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        _user32.SetWindowPos.restype = wt.BOOL
+        _user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+        _user32.GetWindowPlacement.restype = wt.BOOL
+        _user32.SetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+        _user32.SetWindowPlacement.restype = wt.BOOL
+        _user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+        _user32.ScreenToClient.restype = wt.BOOL
+        _user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        _user32.PostMessageW.restype = wt.BOOL
+
+
+_setup_win32_prototypes()
+
+
+def current_foreground() -> int:
+    """当前前台窗口句柄（0=无）。"""
+    try:
+        return int(_user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def restore_foreground(target: int) -> bool:
+    """把前台窗口还原为 target（AttachThreadInput + SetForegroundWindow）。成功返回 True。"""
+    if os.name != "nt" or not target:
+        return False
+    try:
+        if current_foreground() == int(target):
+            return True
+        cur = current_foreground()
+        ct = ctypes.windll.kernel32.GetCurrentThreadId()
+        attached: list[int] = []
+        for h in (cur, int(target)):
+            if not h:
+                continue
+            tid = _user32.GetWindowThreadProcessId(h, None)
+            if tid and tid != ct and tid not in attached:
+                if _user32.AttachThreadInput(ct, tid, True):
+                    attached.append(tid)
+        try:
+            _user32.BringWindowToTop(int(target))
+            _user32.SetForegroundWindow(int(target))
+        finally:
+            for tid in attached:
+                _user32.AttachThreadInput(ct, tid, False)
+        time.sleep(0.12)
+        return current_foreground() == int(target)
+    except Exception:
+        return False
+
+
+def _prompt_matches(val: str, prompt: str) -> bool:
+    """比较输入框回读文本与目标提示词（容忍首尾空白/换行归一化差异）。"""
+    a = (val or "").replace("\r", "").strip()
+    b = (prompt or "").replace("\r", "").strip()
+    if a == b:
+        return True
+    if len(a) < 1 or len(b) < 1:
+        return False
+    if abs(len(a) - len(b)) <= max(4, int(len(b) * 0.02)) and a[:24] == b[:24] and a[-24:] == b[-24:]:
+        return True
+    return False
 
 
 def desktop_locked() -> bool:
@@ -575,6 +676,9 @@ class NativeGemini:
         self.win = None
         self.hwnd: int = 0
         self.pid: int = 0
+        self._bg_depth = 0
+        self._bg_state: dict | None = None
+        self._wait_state = None
 
     # ---------------------------- 连接 / 启动 ---------------------------- #
 
@@ -703,6 +807,7 @@ class NativeGemini:
     # ---------------------------- 状态快照 ---------------------------- #
 
     def snapshot(self) -> dict:
+        self._guard_fg()
         title, txt = self._doc_text()
         val, blank = self._value()
         btns = [n for n, _ in self._buttons()]
@@ -759,6 +864,10 @@ class NativeGemini:
                     + (f"；草稿已备份到 {backup}" if backup else "")
                 )
             el = self._find_new_chat_element()
+            wait_el = time.monotonic() + 8.0
+            while el is None and time.monotonic() < wait_el:
+                time.sleep(0.3)
+                el = self._find_new_chat_element()
             if el is None:
                 raise PageNotReady("找不到「发起新对话」入口（应用界面可能已更新）")
             for attempt in range(3):
@@ -769,6 +878,7 @@ class NativeGemini:
                     el2 = self._find_new_chat_element()
                     if el2 is not None:
                         self._invoke(el2)
+                self._guard_fg()
                 deadline = time.monotonic() + 12.0
                 while time.monotonic() < deadline:
                     st = self.snapshot()
@@ -796,6 +906,180 @@ class NativeGemini:
             time.sleep(0.6)
         raise ConvNotFound(f"Gemini 应用当前对话里找不到标记「{fingerprint}」及其后的回答，可能已切到别的对话或停在未发言的新对话；请重新 dispatch 派发。")
 
+
+    # ---------------------------- 零弹窗纯后台（贴底显示 + 无焦点 UIA 输入） ---------------------------- #
+
+    def _bg_enabled(self) -> bool:
+        """是否启用零弹窗纯后台通道（默认开）；GEMINIDOCK_NATIVE_FOREGROUND=1 强制旧的前台方案。"""
+        v = (os.environ.get("GEMINIDOCK_NATIVE_FOREGROUND") or "").strip().lower()
+        return v not in ("1", "true", "yes", "on")
+
+    def _get_placement(self):
+        wp = _WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+        try:
+            if not _user32.GetWindowPlacement(self.hwnd, ctypes.byref(wp)):
+                return None
+        except Exception:
+            return None
+        return wp
+
+    def _show_bottom(self) -> None:
+        """显示窗口但不激活，并压到 z 序最底层（不遮挡用户当前工作；Chromium 才会继续渲染并刷新 UIA 树）。"""
+        try:
+            _user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+            time.sleep(0.12)
+            _user32.SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def _bg_enter(self) -> None:
+        """进入后台会话（引用计数；可嵌套）。首次进入时记录最小化/前台状态并把最小化窗口贴底显示。"""
+        if self._bg_depth == 0:
+            st = {
+                "prev_fg": current_foreground(),
+                "was_iconic": self._is_iconic(),
+                "placement": self._get_placement(),
+            }
+            self._bg_state = st
+            if st["was_iconic"]:
+                self._show_bottom()
+                time.sleep(0.4)
+            with contextlib.suppress(Exception):
+                atexit.register(self._emergency_restore)
+        self._bg_depth += 1
+
+    def _bg_exit(self) -> None:
+        """退出后台会话：引用计数归零时恢复最小化，并把被我们抢到的前台还给用户原窗口。"""
+        if self._bg_depth <= 0:
+            return
+        self._bg_depth -= 1
+        if self._bg_depth > 0:
+            return
+        st = self._bg_state
+        self._bg_state = None
+        with contextlib.suppress(Exception):
+            atexit.unregister(self._emergency_restore)
+        if not st:
+            return
+        try:
+            if st.get("was_iconic") and st.get("placement") is not None:
+                _user32.SetWindowPlacement(self.hwnd, ctypes.byref(st["placement"]))
+            prev = int(st.get("prev_fg") or 0)
+            if prev and prev != self.hwnd and current_foreground() in (self.hwnd, 0):
+                restore_foreground(prev)
+        except Exception:
+            pass
+
+    def _emergency_restore(self) -> None:
+        """进程退出时的兜底：若还处于后台会话则恢复最小化与前台。"""
+        if self._bg_state is None:
+            return
+        self._bg_depth = 1
+        self._bg_exit()
+
+    def _guard_fg(self) -> None:
+        """后台会话期间：若前台被我们的操作抢到了 Gemini 窗口，立即还给用户原前台窗口。"""
+        st = self._bg_state
+        if not st:
+            return
+        prev = int(st.get("prev_fg") or 0)
+        if not prev or prev == self.hwnd:
+            return
+        try:
+            if current_foreground() == self.hwnd:
+                restore_foreground(prev)
+        except Exception:
+            pass
+
+    def _bg_click_screen(self, sx: int, sy: int) -> bool:
+        """后台点击屏幕坐标：向 Gemini 窗口 PostMessage 投递鼠标消息（不移动真实光标、不激活窗口、不依赖前台）。"""
+        try:
+            pt = wt.POINT(int(sx), int(sy))
+            if not _user32.ScreenToClient(self.hwnd, ctypes.byref(pt)):
+                return False
+            lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+            _user32.PostMessageW(self.hwnd, WM_MOUSEMOVE, 0, lp)
+            time.sleep(0.12)
+            _user32.PostMessageW(self.hwnd, WM_LBUTTONDOWN, 1, lp)
+            time.sleep(0.07)
+            _user32.PostMessageW(self.hwnd, WM_LBUTTONUP, 0, lp)
+            self._guard_fg()
+            return True
+        except Exception:
+            return False
+
+    def _bg_click_element(self, element) -> bool:
+        """后台点击元素中心（用元素屏幕矩形换算，不碰真实鼠标）。"""
+        try:
+            r = element.CurrentBoundingRectangle
+            cx, cy = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+            if cx <= 0 and cy <= 0:
+                return False
+            return self._bg_click_screen(cx, cy)
+        except Exception:
+            return False
+
+    def _bg_press(self, vk: int) -> None:
+        """后台按键（PostMessage WM_KEYDOWN/UP；不抢前台）。"""
+        with contextlib.suppress(Exception):
+            _user32.PostMessageW(self.hwnd, WM_KEYDOWN, vk, 0)
+            time.sleep(0.03)
+            _user32.PostMessageW(self.hwnd, WM_KEYUP, vk, 0)
+
+    def _find_send_button(self):
+        for n, e in self._buttons():
+            if n.startswith("发送") or n.lower().startswith("send"):
+                return n, e
+        return None, None
+
+    def _set_prompt_value_bg(self, prompt: str, timeout: float | None = None) -> bool:
+        """用 UIA ValuePattern.SetValue 写入提示词（无焦点、后台）。Chromium 的 SetValue 是异步的：
+        轮询回读输入框，直到与提示词一致且「发送」按钮出现。"""
+        edit = self._edit()
+        if edit is None:
+            return False
+        try:
+            vp = edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+            vp.SetValue(prompt)
+        except Exception:
+            return False
+        self._guard_fg()
+        if timeout is None:
+            timeout = min(120.0, 10.0 + len(prompt) / 70.0)
+        deadline = time.monotonic() + timeout
+        matched_at = 0.0
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            val, blank = self._value()
+            if not blank and _prompt_matches(val, prompt):
+                matched_at = matched_at or time.monotonic()
+                _n, btn = self._find_send_button()
+                if btn is not None:
+                    return True
+                if time.monotonic() - matched_at > 6.0:
+                    return False
+            elif matched_at and time.monotonic() - matched_at > 6.0:
+                return False
+        return False
+
+    def _clear_prompt_bg(self, timeout: float = 8.0) -> bool:
+        """后台清空输入框（SetValue("")）并等回读为空。"""
+        edit = self._edit()
+        if edit is None:
+            return False
+        try:
+            vp = edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+            vp.SetValue("")
+        except Exception:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            _val, blank = self._value()
+            if blank:
+                return True
+        return False
 
     # ---------------------------- 输入与发送 ---------------------------- #
 
@@ -847,10 +1131,20 @@ class NativeGemini:
         try:
             if was_iconic:
                 _user32.ShowWindow(self.hwnd, SW_MINIMIZE)
-            if prev_fg and prev_fg != self.hwnd:
-                _user32.SetForegroundWindow(prev_fg)
+            elif self._bg_state and self._bg_state.get("was_iconic") and not self._is_iconic():
+                # 后台会话仍进行中：前台回退方案结束后把窗口重新贴回底层，避免停在其他窗口之上
+                self._show_bottom()
+            if prev_fg and prev_fg != self.hwnd and current_foreground() != int(prev_fg):
+                if not restore_foreground(int(prev_fg)):
+                    _user32.SetForegroundWindow(prev_fg)
         except Exception:
             pass
+
+    def _tuck_if_needed(self) -> None:
+        """后台会话期间若窗口被前台回退方案显露到最前，重新贴回 z 序底层（不激活）。"""
+        st = self._bg_state
+        if st and st.get("was_iconic") and not self._is_iconic():
+            self._show_bottom()
 
     def _foreground_is_self(self) -> bool:
         """前台窗口是否真是本应用（且未最小化）。"""
@@ -861,7 +1155,19 @@ class NativeGemini:
 
     @contextlib.contextmanager
     def _temporarily_visible(self, settle: float = 0.6):
-        """若窗口当前最小化则临时恢复（UIA 读取/无模式控件在其最小化时会冻结），退出时还原。"""
+        """让窗口保持“可渲染但用户无感”的状态（代码里历史叫 temporarily_visible）。
+
+        默认（零弹窗纯后台）：若窗口当前最小化，用 SW_SHOWNOACTIVATE 贴到 z 序最底层显示——不激活、不抢前台，
+        但 Chromium 会正常渲染并刷新 UIA 无障碍树；退出时还原最小化，并把被抢的前台还给用户。
+        设 GEMINIDOCK_NATIVE_FOREGROUND=1 则沿用旧行为：SW_RESTORE 显示窗口（可能抢前台）。
+        """
+        if self._bg_enabled():
+            self._bg_enter()
+            try:
+                yield
+            finally:
+                self._bg_exit()
+            return
         prev_fg = int(_user32.GetForegroundWindow())
         was_iconic = self._is_iconic()
         try:
@@ -897,8 +1203,79 @@ class NativeGemini:
             time.sleep(0.3)
         return self.snapshot()["send_btn"]
 
+    def _submit_bg(self, prompt: str, say) -> bool:
+        """纯后台发送：UIA ValuePattern.SetValue 写入 → Invoke「发送」按钮 → 轮询对话文本变长确认送达。
+
+        返回 True=已确认送达；返回 False=后台通道没走通（未按发送，调用方可回退前台方案）；
+        如果已经按了发送却等不到对话变长，抛 SendFailed(MAYBE_SENT)。
+        """
+        say(f"后台键入提示词（{len(prompt)} 字符，无焦点）…")
+        if not self._set_prompt_value_bg(prompt):
+            self._clear_prompt_bg(timeout=4.0)
+            say("后台写入未生效，改用旧通道…")
+            return False
+        self._guard_fg()
+        pre = self.snapshot()
+        pre_len = pre["doc_len"]
+        _nm, btn = self._find_send_button()
+        if btn is None:
+            self._clear_prompt_bg(timeout=6.0)
+            say("找不到「发送」按钮，改用旧通道…")
+            return False
+        try:
+            btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+        except Exception:
+            self._clear_prompt_bg(timeout=6.0)
+            say("后台点击「发送」失败，改用旧通道…")
+            return False
+        self._guard_fg()
+        say("已点击发送（后台），确认消息进入对话…")
+        # 应用处理发送有延迟（实测可达数秒），给足 25 秒再判定是否发出
+        probe_end = time.monotonic() + 25.0
+        while time.monotonic() < probe_end:
+            cur = self.snapshot()
+            if cur["doc_len"] != pre_len:
+                return True
+            time.sleep(0.25)
+        raise SendFailed("已点击发送按钮但未确认消息进入对话（MAYBE_SENT：可能已发送成功，请先检查应用当前对话再决定是否重派）")
+
     def _submit(self, prompt: str, say, *, keep_visible: bool = False) -> None:
-        """把窗口短暂前置 → 键入提示词 → 回车发送。
+        """把提示词送进 Gemini 并发送。
+
+        默认走零弹窗纯后台通道（UIA ValuePattern.SetValue 写入 + Invoke「发送」按钮，不抢前台、不动键鼠/剪贴板）；
+        后台通道没走通时回退旧方案（窗口短暂前置 + SendInput 键入 + Enter）。
+        keep_visible=True 时不立即恢复最小化/前台，留给调用方在等待结束后调用 _finish_wait()：
+        Chromium 窗口一旦最小化会冻结 UIA 无障碍树刷新，轮询读到的文档文本会停在发送瞬间。
+        """
+        st = self.snapshot()
+        if st["stop"]:
+            raise PageNotReady("Gemini 应用正在生成其他回答，请稍后再派发")
+        if not st["blank"] and st["composer"].strip():
+            backup = ""
+            with contextlib.suppress(Exception):
+                backup = backup_draft(st["composer"])
+            raise PageNotReady(
+                "Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）"
+                + (f"；草稿已备份到 {backup}" if backup else "")
+            )
+        if self._bg_enabled():
+            self._bg_enter()
+            try:
+                handled = self._submit_bg(prompt, say)
+            except BaseException:
+                self._bg_exit()
+                raise
+            if handled:
+                if keep_visible:
+                    self._wait_state = ("bg",)
+                else:
+                    self._bg_exit()
+                return
+            self._bg_exit()
+        self._submit_fg(prompt, say, keep_visible=keep_visible)
+
+    def _submit_fg(self, prompt: str, say, *, keep_visible: bool = False) -> None:
+        """旧通道：把窗口短暂前置 → SendInput 键入提示词 → 回车发送。
 
         keep_visible=True 时不立即恢复最小化/前台，留给调用方在等待结束后调用 _finish_wait()：
         Chromium 窗口一旦最小化会冻结 UIA 无障碍树刷新，轮询读到的文档文本会停在发送瞬间。
@@ -973,7 +1350,11 @@ class NativeGemini:
         """等待结束后恢复发送前保存的最小化/前台状态（与 keep_visible=True 配对）。"""
         state = getattr(self, "_wait_state", None)
         self._wait_state = None
-        if state:
+        if not state:
+            return
+        if state == ("bg",):
+            self._bg_exit()
+        else:
             self._restore_focus(state[0], state[1])
 
     # ---------------------------- 模型切换（模式选择器） ---------------------------- #
@@ -1099,20 +1480,17 @@ class NativeGemini:
 
     def list_models(self) -> dict:
         """读取可选模型列表与当前模型（只读：展开读完即收起，不改选择）。"""
-        prev_fg = int(_user32.GetForegroundWindow())
-        was_iconic = self._is_iconic()
         cur = self.current_model()
         options: list[str] = []
-        try:
-            options = self._open_model_menu(allow_mouse=False)
-            for _e, raw in self._model_radios():
-                if "已选中" in raw or "已选择" in raw:
-                    cur = _parse_model_from_radio(raw) or cur
-                    break
-        finally:
-            self._close_model_menu()
-            if was_iconic:
-                self._restore_focus(prev_fg, was_iconic)
+        with self._temporarily_visible():
+            try:
+                options = self._open_model_menu(allow_mouse=False)
+                for _e, raw in self._model_radios():
+                    if "已选中" in raw or "已选择" in raw:
+                        cur = _parse_model_from_radio(raw) or cur
+                        break
+            finally:
+                self._close_model_menu()
         return {"current": cur, "models": options}
 
     def set_model(self, name: str, log=None) -> str:
@@ -1126,6 +1504,9 @@ class NativeGemini:
             return cur
         prev_fg = int(_user32.GetForegroundWindow())
         was_iconic = self._is_iconic()
+        bg = self._bg_enabled()
+        if bg:
+            self._bg_enter()
         chosen = ""
         try:
             self._close_model_menu()
@@ -1159,6 +1540,7 @@ class NativeGemini:
                 hit.GetCurrentPattern(10010).QueryInterface(self.UIA.IUIAutomationSelectionItemPattern).Select()
             except Exception:
                 pass
+            self._guard_fg()
             deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline and not _is_active():
                 time.sleep(0.3)
@@ -1199,7 +1581,11 @@ class NativeGemini:
                 )
         finally:
             self._close_model_menu()
-            self._restore_focus(prev_fg, was_iconic)
+            if bg:
+                self._tuck_if_needed()
+                self._bg_exit()
+            else:
+                self._restore_focus(prev_fg, was_iconic)
         say(f"已切换模型 → {chosen}")
         return chosen
 
@@ -1230,16 +1616,22 @@ class NativeGemini:
 
     def _toggle_segment(self, label: str, timeout: float = 10.0) -> None:
         btn = None
-        for nm, e in self._buttons():
-            if nm == label:
-                btn = e
+        wait_btn = time.monotonic() + max(6.0, min(timeout, 12.0))
+        while True:
+            for nm, e in self._buttons():
+                if nm == label:
+                    btn = e
+                    break
+            if btn is not None or time.monotonic() >= wait_btn:
                 break
+            time.sleep(0.3)
         if btn is None:
             raise PageNotReady(f"当前界面找不到「{label}」模式切换按钮")
         try:
             btn.GetCurrentPattern(10015).QueryInterface(self.UIA.IUIAutomationTogglePattern).Toggle()
         except Exception as exc:
             raise PageNotReady(f"切换「{label}」模式失败：{exc}") from exc
+        self._guard_fg()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             ts = self.toggle_states()
@@ -1299,11 +1691,77 @@ class NativeGemini:
                 return True
         return True  # 有"移除附加的文件夹"但没有同名按钮（名称可能被截断），按已附加处理
 
+    def _attach_folder_bg(self, mount_path: str, timeout: float = 15.0) -> bool:
+        """后台附加文件夹：PostMessage 点击 folder-chip（它只在悬停/点击后弹出菜单）→ 选中同名文件夹。
+        成功返回 True；菜单没弹出/点击无效返回 False（调用方回退前台方案）；找不到目标文件夹则直接抛 PageNotReady。"""
+        want = os.path.normcase(os.path.normpath(mount_path))
+        # 刚切到任务模式时 folder-chip 可能还没渲染进 UIA 树：轮询等待
+        chip = None
+        chip_deadline = time.monotonic() + 12.0
+        while time.monotonic() < chip_deadline:
+            _chip_name, chip = self._find_folder_chip()
+            if chip is not None:
+                break
+            time.sleep(0.3)
+        if chip is None:
+            return False
+        items: list = []
+        for _attempt in range(2):
+            if not self._bg_click_element(chip):
+                return False
+            popup_deadline = time.monotonic() + 4.0
+            while time.monotonic() < popup_deadline:
+                items = []
+                for e in self._find_all(50007):  # ListItem
+                    try:
+                        if "folder-menu-item" in (e.CurrentClassName or ""):
+                            items.append(e)
+                    except Exception:
+                        pass
+                if items:
+                    break
+                time.sleep(0.25)
+            if items:
+                break
+        if not items:
+            return False
+        target = None
+        for e in items:
+            nm = (e.CurrentName or "")
+            if want in os.path.normcase(nm) or os.path.basename(want) in os.path.normcase(nm):
+                target = e
+                break
+        if target is None:
+            self._bg_press(VK_ESCAPE)  # 尽力收起弹层
+            names = "、".join((e.CurrentName or "").strip() for e in items)[:200]
+            raise PageNotReady(f"已连接文件夹列表里没有找到 {mount_path}（列表：{names}）。请先在 Gemini 应用任务模式里连接该文件夹。")
+        selected = False
+        try:
+            target.GetCurrentPattern(10010).QueryInterface(self.UIA.IUIAutomationSelectionItemPattern).Select()
+            selected = True
+        except Exception:
+            selected = self._bg_click_element(target)
+        self._guard_fg()
+        if not selected:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = self.snapshot()
+            if "移除附加的文件夹" in st["doc"]:
+                return True
+            time.sleep(0.4)
+        raise PageNotReady(f"已点击列表里的 {os.path.basename(os.path.normpath(mount_path))}，但界面没有出现已附加的文件夹标记")
+
     def attach_folder(self, mount_path: str, timeout: float = 15.0) -> None:
-        """在任务模式的新对话里附加已连接的文件夹。需要短暂把应用窗口前置（folder-chip 只能用真实鼠标点击）。"""
+        """在任务模式的新对话里附加已连接的文件夹（优先后台 PostMessage 点击；走不通再回退前台鼠标点击）。"""
         if self.folder_attached(mount_path):
             return
         want = os.path.normcase(os.path.normpath(mount_path))
+        if self._bg_enabled():
+            with self._temporarily_visible():
+                if self._attach_folder_bg(mount_path, timeout=timeout):
+                    return
+                # 后台通道没走通 → 回退旧的前台鼠标点击方案
         prev_fg = int(_user32.GetForegroundWindow())
         was_iconic = self._is_iconic()
         ok = False
@@ -1377,6 +1835,12 @@ class NativeGemini:
 
     def _sidebar_conv_menu_buttons(self):
         out = []
+        # 侧栏按钮的 x 范围按窗口宽度比例判断（DPI 缩放后是物理像素，固定 340 只在 100% 缩放下成立）
+        limit = 340
+        with contextlib.suppress(Exception):
+            wr = wt.RECT()
+            if _user32.GetWindowRect(self.hwnd, ctypes.byref(wr)) and wr.right > wr.left:
+                limit = max(340, int((wr.right - wr.left) * 0.33))
         for nm, e in self._buttons():
             if not (nm.startswith("“") and nm.endswith("”的更多选项")):
                 continue
@@ -1384,7 +1848,7 @@ class NativeGemini:
                 r = e.CurrentBoundingRectangle
             except Exception:
                 continue
-            if r.right <= 0 or r.left > 340 or r.right > 340:
+            if r.right <= 0 or r.left < 0 or r.right > limit:
                 continue
             out.append((r.top, nm, e, r))
         out.sort(key=lambda x: x[0])
@@ -1394,11 +1858,141 @@ class NativeGemini:
         """返回侧栏会话标题列表（按界面从上到下顺序，通常顶部为最近/当前的对话）。"""
         return [nm[len("“"):-len("”的更多选项")] for _top, nm, _e, _r in self._sidebar_conv_menu_buttons()]
 
+    def _title_stem(self) -> str:
+        """当前对话标题（窗口标题形如 '<标题> - Google Gemini'，去掉后缀）。"""
+        t = (self.snapshot().get("title") or "").strip()
+        suf = " - Google Gemini"
+        if t.endswith(suf):
+            return t[: -len(suf)].strip()
+        return t
+
+    def _switch_conversation_bg(self, title: str, timeout: float = 10.0) -> bool:
+        """后台点击侧栏同名对话链接，把该对话切为当前对话（不抢前台）。"""
+        if self._title_stem() == title:
+            return True
+        link = None
+        for nm, e in self._links():
+            if nm == title:
+                link = e
+                break
+        if link is None or not self._bg_click_element(link):
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            if self._title_stem() == title:
+                return True
+        return False
+
+    def _rename_bg(self, title: str, old_title: str = "", timeout: float = 15.0):
+        """纯后台重命名：右上角「对话操作菜单」→ 重命名 → 对话框写入新标题 → 确认。
+
+        返回新标题；菜单/对话框没能打开时返回 None（调用方回退旧的前台鼠标方案）。
+        """
+        if old_title and old_title.strip():
+            want = old_title.strip()
+            if self._title_stem() != want:
+                if not self._switch_conversation_bg(want):
+                    return None
+        # 1) 点开右上角「对话操作菜单。」按钮（PostMessage 点击，不抢前台）
+        menu_item = None
+        for _attempt in range(3):
+            btn = None
+            for nm, e in self._buttons():
+                if "对话操作菜单" in nm:
+                    btn = e
+                    break
+            if btn is None:
+                time.sleep(0.5)
+                continue
+            if not self._bg_click_element(btn):
+                continue
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and menu_item is None:
+                time.sleep(0.25)
+                for e in self._find_all(50011):  # MenuItem
+                    if (e.CurrentName or "").strip() == "重命名":
+                        menu_item = e
+                        break
+            if menu_item is not None:
+                break
+        if menu_item is None:
+            return None
+        # 2) 点「重命名」菜单项（这个菜单的 MenuItem 上 Invoke 不触发，必须后台点击）
+        rename_el = None
+        for _attempt in range(2):
+            if not self._bg_click_element(menu_item):
+                break
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and rename_el is None:
+                time.sleep(0.25)
+                for e in self._find_all(50004):
+                    cl = e.CurrentClassName or ""
+                    nm = (e.CurrentName or "").strip()
+                    if "native-input" in cl or nm == "重命名此对话":
+                        rename_el = e
+                        break
+            if rename_el is not None:
+                break
+        if rename_el is None:
+            return None
+        # 3) 写新标题（ValuePattern 异步，回读校验）
+        vp = None
+        try:
+            vp = rename_el.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+            vp.SetValue(title)
+        except Exception as exc:
+            raise PageNotReady(f"写入新标题失败：{exc}") from exc
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            time.sleep(0.2)
+            with contextlib.suppress(Exception):
+                if (vp.CurrentValue or "").strip() == title:
+                    break
+        # 4) 点「重命名」确认
+        confirm = None
+        with contextlib.suppress(Exception):
+            for e in self._find_all(50000):
+                if (e.CurrentName or "").strip() == "重命名":
+                    confirm = e
+                    break
+        if confirm is None:
+            self._bg_press(VK_ESCAPE)
+            raise PageNotReady("重命名对话框缺少「重命名」确认按钮")
+        try:
+            confirm.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+        except Exception:
+            self._bg_click_element(confirm)
+        self._guard_fg()
+        # 5) 校验：窗口标题或侧栏出现新标题
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            if self._title_stem() == title or title in self.sidebar_conversations():
+                return title
+        raise PageNotReady(f"已提交重命名，但侧栏未出现标题「{title}」")
+
     def rename_conversation(self, new_title: str, *, old_title: str = "", timeout: float = 15.0) -> str:
-        """重命名侧栏对话。old_title 指定则定位同名项，否则取最顶部（最近/当前）对话。成功返回新标题。"""
+        """重命名对话。old_title 指定则定位同名对话（会先切到该对话），否则取当前对话。成功返回新标题。
+
+        默认零弹窗纯后台：对话操作菜单 → 重命名 → 对话框写入 → 确认；
+        后台通道没走通时回退旧方案（前置窗口后用鼠标点侧栏“更多选项”）。
+        """
         title = (new_title or "").strip()[:28]
         if not title:
             raise PageNotReady("重命名标题为空")
+        if self._bg_enabled():
+            with self._temporarily_visible():
+                try:
+                    res = self._rename_bg(title, old_title=old_title, timeout=timeout)
+                except PageNotReady:
+                    raise
+            if res:
+                return res
+            with contextlib.suppress(Exception):
+                self._bg_press(VK_ESCAPE)
+            time.sleep(0.2)
+        # ---- 旧方案（前台鼠标点击侧栏“更多选项”） ----
         with self._temporarily_visible():
             if not self._focus_window():
                 raise PageNotReady("无法把 Gemini 应用窗口切到前台以重命名对话")
@@ -1486,7 +2080,11 @@ class NativeGemini:
         try:
             btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
         except Exception:
-            self._mouse_click_element(btn)
+            if self._bg_enabled():
+                self._bg_click_element(btn)
+            else:
+                self._mouse_click_element(btn)
+        self._guard_fg()
         deadline = time.monotonic() + timeout
         confirmed_at = 0.0
         while time.monotonic() < deadline:
@@ -1501,7 +2099,10 @@ class NativeGemini:
                 try:
                     confirm.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
                 except Exception:
-                    self._mouse_click_element(confirm)
+                    if self._bg_enabled():
+                        self._bg_click_element(confirm)
+                    else:
+                        self._mouse_click_element(confirm)
                 confirmed_at = time.monotonic()
                 time.sleep(0.5)
                 continue
@@ -1515,41 +2116,28 @@ class NativeGemini:
         return False
 
     def interject(self, prompt: str, say=None) -> None:
-        """运行中途插话：停止当前生成，并在同一对话里发送新指令（临时可见，结束后恢复）。"""
+        """运行中途插话：停止当前生成，并在同一对话里发送新指令（后台完成；结束后恢复）。"""
         log = say or self.log
         prompt = (prompt or "").strip()
         if not prompt:
             raise PageNotReady("中途插话内容为空")
         with self._temporarily_visible():
-            if not self._focus_window():
-                raise SendFailed("无法把 Gemini 应用窗口切到前台以插入新指令")
             st = self.snapshot()
             if st.get("stop"):
                 log("检测到仍在生成，先停止当前回答…")
                 if not self._stop_generation():
                     raise SendFailed("停止当前生成超时，无法插入新指令")
-            deadline = time.monotonic() + 6.0
+            deadline = time.monotonic() + 8.0
             while time.monotonic() < deadline:
                 st = self.snapshot()
                 if (not st.get("stop")) and st.get("blank"):
                     break
                 time.sleep(0.25)
-            if not self._focus_window():
-                raise SendFailed("切到前台失败，无法键入中途指令")
-            if not self._type_prompt(prompt):
-                raise SendFailed("中途指令键入校验失败")
-            pre_len = self.snapshot()["doc_len"]
-            _tap(VK_RETURN, 0x1C)
-            started = False
-            probe_end = time.monotonic() + 25.0
-            while time.monotonic() < probe_end:
-                cur = self.snapshot()
-                if cur["doc_len"] != pre_len:
-                    started = True
-                    break
-                time.sleep(0.25)
-            if not started:
-                raise SendFailed("中途指令发送后未进入对话")
+            else:
+                raise SendFailed("等待应用进入可输入状态超时，无法插入新指令")
+            # 走统一的后台发送通道（UIA SetValue + Invoke 发送；未走通时自动回退前台键入）
+            self._submit(prompt, log, keep_visible=False)
+            log("中途指令已发送，对话已进入生成")
 
     @staticmethod
     def _consume_steer_file(path: str) -> str:
@@ -1580,54 +2168,60 @@ class NativeGemini:
 
         say = log or self.log
         say(f"任务模式发送任务书指令（{len(prompt)} 字符）…")
-        self._submit(prompt, say)
-        if on_sent is not None:
-            try:
-                on_sent(self.snapshot())
-            except Exception:
-                pass
-        say("指令已送达，等待 Gemini 在已连接文件夹里写出 result.md…")
-
-        rp = Path(result_path)
-        sent_at = time.monotonic()
-        deadline = sent_at + timeout_sec
-        last_report = 0.0
-        last_doc_len = -1
-        max_bytes = 0
-        while time.monotonic() < deadline:
-            steer = self._consume_steer_file(steer_file)
-            if steer:
-                say("检测到中途插话文件，停止当前生成并发送新指令…")
-                self.interject(steer, say)
-                say("中途指令已发出，继续等待 result.md…")
-                last_report = 0.0
-            # 文件为准（与原版契约一致）
-            if rp.is_file():
+        # 后台模式下发送后继续保持窗口“贴底显示”（不抢前台），UIA 才能持续刷新进度与支持中途插话
+        bg = self._bg_enabled()
+        self._submit(prompt, say, keep_visible=bg)
+        try:
+            if on_sent is not None:
                 try:
-                    raw = rp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    raw = ""
-                size = len(raw.encode("utf-8", errors="replace"))
-                if size > max_bytes:
-                    max_bytes = size
-                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-                if lines and lines[-1].strip("`*_ \t\r") == "DONE":
-                    say(f"result.md 已完成（{len(lines)} 行，{size} 字节）")
-                    return {"text": raw.strip() + "\n", "conv_id": "", "title": self.snapshot()["title"], "ui": "native-task", "already_written": True}
-            now = time.monotonic()
-            if now - last_report >= 10.0:
-                last_report = now
-                try:
-                    st = self.snapshot()
-                    doc_len = st["doc_len"]
-                    tail = st["doc"].replace("\n", " ")[-90:]
+                    on_sent(self.snapshot())
                 except Exception:
-                    doc_len, tail = last_doc_len, ""
-                say(f"  任务进行中… 已跑 {fmt_elapsed(now - sent_at)} · result.md {max_bytes} 字节 · 界面：{tail}")
-            time.sleep(poll_sec)
+                    pass
+            say("指令已送达，等待 Gemini 在已连接文件夹里写出 result.md…")
 
-        # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
-        raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
+            rp = Path(result_path)
+            sent_at = time.monotonic()
+            deadline = sent_at + timeout_sec
+            last_report = 0.0
+            last_doc_len = -1
+            max_bytes = 0
+            while time.monotonic() < deadline:
+                steer = self._consume_steer_file(steer_file)
+                if steer:
+                    say("检测到中途插话文件，停止当前生成并发送新指令…")
+                    self.interject(steer, say)
+                    say("中途指令已发出，继续等待 result.md…")
+                    last_report = 0.0
+                # 文件为准（与原版契约一致）
+                if rp.is_file():
+                    try:
+                        raw = rp.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        raw = ""
+                    size = len(raw.encode("utf-8", errors="replace"))
+                    if size > max_bytes:
+                        max_bytes = size
+                    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                    if lines and lines[-1].strip("`*_ \t\r") == "DONE":
+                        say(f"result.md 已完成（{len(lines)} 行，{size} 字节）")
+                        return {"text": raw.strip() + "\n", "conv_id": "", "title": self.snapshot()["title"], "ui": "native-task", "already_written": True}
+                now = time.monotonic()
+                if now - last_report >= 10.0:
+                    last_report = now
+                    try:
+                        st = self.snapshot()
+                        doc_len = st["doc_len"]
+                        tail = st["doc"].replace("\n", " ")[-90:]
+                    except Exception:
+                        doc_len, tail = last_doc_len, ""
+                    say(f"  任务进行中… 已跑 {fmt_elapsed(now - sent_at)} · result.md {max_bytes} 字节 · 界面：{tail}")
+                time.sleep(poll_sec)
+
+            # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
+            raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
+        finally:
+            if bg:
+                self._finish_wait()
 
     def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None, marker: str = "", steer_file: str = "") -> dict:
         say = log or self.log

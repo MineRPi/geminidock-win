@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.7.0-win"
+VERSION = "0.8.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -487,77 +487,80 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
         update(conv_id=cid)
         log_line(f"[{task_id}] 提示词已送达（conv_id={cid}）")
 
-    try:
-        if conv_id and conv_id.startswith("app-"):
-            origin = conv_id[len("app-"):]
-            if native_task:
-                # 任务对话完成后应用会断开该会话的文件夹连接（连接器 SessionComplete → Conversation removed），
-                # 原地追问调不动工具；因此新开任务对话，用上一轮 task 目录的 result.md 作为上下文
-                log_line(f"[{task_id}] 任务模式追问：新开任务对话，以上一轮任务 {origin} 的 result.md 作为上下文…")
-                gem.new_chat(timeout=min(30.0, timeout_sec))
-                log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
-                gem.setup_task_chat(native_mount)
+    # 后台模式：整个派发过程只进入一次后台会话——窗口贴底显示（不抢前台、不激活），结束后恢复最小化并把前台还给用户
+    cm = gem._temporarily_visible() if gem._bg_enabled() else contextlib.nullcontext()
+    with cm:
+        try:
+            if conv_id and conv_id.startswith("app-"):
+                origin = conv_id[len("app-"):]
+                if native_task:
+                    # 任务对话完成后应用会断开该会话的文件夹连接（连接器 SessionComplete → Conversation removed），
+                    # 原地追问调不动工具；因此新开任务对话，用上一轮 task 目录的 result.md 作为上下文
+                    log_line(f"[{task_id}] 任务模式追问：新开任务对话，以上一轮任务 {origin} 的 result.md 作为上下文…")
+                    gem.new_chat(timeout=min(30.0, timeout_sec))
+                    log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
+                    gem.setup_task_chat(native_mount)
+                else:
+                    log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
+                    gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
+            elif conv_id:
+                raise ConvNotFound(
+                    f"会话 {conv_id} 是网页后端（chrome）产生的句柄，不是原生应用后端的 app-<task_id>；"
+                    "续聊请加 --backend web，或重新 dispatch 一个 native 任务。"
+                )
             else:
-                log_line(f"[{task_id}] 沿用 Gemini 应用内当前对话（{conv_id}），校验身份…")
-                gem.verify_fingerprint(f"任务 ID：{origin}", timeout=min(20.0, timeout_sec))
-        elif conv_id:
-            raise ConvNotFound(
-                f"会话 {conv_id} 是网页后端（chrome）产生的句柄，不是原生应用后端的 app-<task_id>；"
-                "续聊请加 --backend web，或重新 dispatch 一个 native 任务。"
+                log_line(f"[{task_id}] 在 Gemini 应用中新建对话…")
+                gem.new_chat(timeout=min(30.0, timeout_sec))
+                if native_task:
+                    log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
+                    gem.setup_task_chat(native_mount)
+                else:
+                    gem.enter_chat_mode()
+        except PageNotReady as exc:
+            # 新建对话 / 切换任务模式 / 附加文件夹失败 → 对齐原版退出码 12（会话或任务模式异常）
+            raise SessionSetupError(str(exc)) from exc
+
+        model_label = ""
+        if want_model:
+            log_line(f"[{task_id}] 切换模型 → {want_model} …")
+            model_label = gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
+            update(model_label=model_label)
+
+        update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
+        poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
+        steer_file = (getattr(args, "steer_file", None) or "").strip()
+        if native_task:
+            res = gem.ask_task(
+                prompt,
+                result_path,
+                timeout_sec=timeout_sec,
+                poll_sec=max(0.5, poll),
+                on_sent=on_sent,
+                log=lambda m: log_line(f"[{task_id}] {m}"),
+                steer_file=steer_file,
             )
         else:
-            log_line(f"[{task_id}] 在 Gemini 应用中新建对话…")
-            gem.new_chat(timeout=min(30.0, timeout_sec))
-            if native_task:
-                log_line(f"[{task_id}] 切换到任务模式并附加已连接文件夹 {native_mount} …")
-                gem.setup_task_chat(native_mount)
-            else:
-                gem.enter_chat_mode()
-    except PageNotReady as exc:
-        # 新建对话 / 切换任务模式 / 附加文件夹失败 → 对齐原版退出码 12（会话或任务模式异常）
-        raise SessionSetupError(str(exc)) from exc
-
-    model_label = ""
-    if want_model:
-        log_line(f"[{task_id}] 切换模型 → {want_model} …")
-        model_label = gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
-        update(model_label=model_label)
-
-    update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
-    poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
-    steer_file = (getattr(args, "steer_file", None) or "").strip()
-    if native_task:
-        res = gem.ask_task(
-            prompt,
-            result_path,
-            timeout_sec=timeout_sec,
-            poll_sec=max(0.5, poll),
-            on_sent=on_sent,
-            log=lambda m: log_line(f"[{task_id}] {m}"),
-            steer_file=steer_file,
-        )
-    else:
-        res = gem.ask(
-            prompt,
-            timeout_sec=timeout_sec,
-            stable_sec=2.0,
-            poll_sec=poll,
-            on_sent=on_sent,
-            log=lambda m: log_line(f"[{task_id}] {m}"),
-            marker=f"任务 ID：{task_id}",
-            steer_file=steer_file,
-        )
-    res["conv_id"] = f"app-{task_id}"
-    if model_label:
-        res["model_label"] = model_label
-    conv_title = (getattr(args, "conv_title", None) or "").strip()[:28]
-    if conv_title:
-        try:
-            actual = gem.rename_conversation(conv_title)
-            res["conv_title"] = actual
-            log_line(f"[{task_id}] 会话已重命名为「{actual}」")
-        except Exception as exc:  # noqa: BLE001
-            log_line(f"[{task_id}] [警告] 会话重命名失败（不影响任务结果）：{exc}")
+            res = gem.ask(
+                prompt,
+                timeout_sec=timeout_sec,
+                stable_sec=2.0,
+                poll_sec=poll,
+                on_sent=on_sent,
+                log=lambda m: log_line(f"[{task_id}] {m}"),
+                marker=f"任务 ID：{task_id}",
+                steer_file=steer_file,
+            )
+        res["conv_id"] = f"app-{task_id}"
+        if model_label:
+            res["model_label"] = model_label
+        conv_title = (getattr(args, "conv_title", None) or "").strip()[:28]
+        if conv_title:
+            try:
+                actual = gem.rename_conversation(conv_title)
+                res["conv_title"] = actual
+                log_line(f"[{task_id}] 会话已重命名为「{actual}」")
+            except Exception as exc:  # noqa: BLE001
+                log_line(f"[{task_id}] [警告] 会话重命名失败（不影响任务结果）：{exc}")
     return res
 
 
