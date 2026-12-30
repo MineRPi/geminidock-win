@@ -387,6 +387,21 @@ class ReplyTimeout(WebError):
         self.partial = partial
 
 
+class TaskStalled(WebError):
+    """对话提前停顿（已不在生成状态），result.md 长时间没有进展 / 续跑达到上限仍未出现 DONE。对齐原版退出码 16。"""
+    exit_code = 16
+
+
+class NeedsAttention(WebError):
+    """对话停在「需要注意」（等待人工确认）超过阈值仍未继续。对齐原版退出码 17。"""
+    exit_code = 17
+
+
+class ConvLost(WebError):
+    """续聊目标会话持续找不到（标记消失/侧栏无此对话，应用重启或会话被删）。对齐原版退出码 19。"""
+    exit_code = 19
+
+
 _EMPTY_STATE = {
     "account": "loading", "composer": False, "composerLen": 0, "sendButton": False, "sendDisabled": True,
     "stop": False, "turn": "", "ui": "", "guest": False, "count": 0, "lastLen": 0, "lastHash": "", "url": "", "convId": "",

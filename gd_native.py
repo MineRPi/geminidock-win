@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-from gd_web import ConvNotFound, NotLoggedIn, PageNotReady, ReplyTimeout, SendFailed, WebError
+from gd_web import ConvLost, ConvNotFound, NeedsAttention, NotLoggedIn, PageNotReady, ReplyTimeout, SendFailed, TaskStalled, WebError
 
 if os.name == "nt":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -713,16 +713,41 @@ class NativeGemini:
         except Exception as exc:
             raise PageNotReady(f"无法附着 Gemini 应用窗口：{exc}") from exc
 
-        # 等待 Chromium 把网页无障碍树暴露给 UIA（首次附着可能要几秒）
-        deadline = time.monotonic() + (25.0 if launched else min(max(3.0, timeout), 10.0))
+        # 等待 Chromium 把网页无障碍树暴露给 UIA（首次附着/刚重启后可能要数秒到二十秒）。
+        # 刚重启或刚启动的应用若处于最小化状态，Chromium 可能还没渲染出页面（UIA 树只有空壳「Gemini / 主菜单」）：
+        # 此时临时贴底显示（不激活、不抢前台）促使它完成渲染，找到输入框后再还原最小化。
+        deadline = time.monotonic() + (30.0 if launched else max(8.0, min(timeout, 20.0)))
+        orig_wp = None
+        nudged = False
+        ready = False
         while time.monotonic() < deadline:
             try:
                 if self._edit() is not None:
-                    return self
+                    ready = True
+                    break
                 self._doc()
             except Exception:
                 pass
+            if (not nudged) and self._is_iconic():
+                orig_wp = self._get_placement()
+                try:
+                    self._show_bottom()
+                except Exception:
+                    pass
+                nudged = True
+                time.sleep(1.0)
+                continue
             time.sleep(0.5)
+        if nudged:
+            try:
+                if orig_wp is not None:
+                    _user32.SetWindowPlacement(self.hwnd, ctypes.byref(orig_wp))
+                else:
+                    _user32.ShowWindow(self.hwnd, SW_MINIMIZE)
+            except Exception:
+                pass
+        if ready:
+            return self
         if launched:
             pass
         doc = self._doc_text()[1]
@@ -803,6 +828,27 @@ class NativeGemini:
 
     def _is_iconic(self) -> bool:
         return bool(_user32.IsIconic(self.hwnd))
+
+    def _app_alive(self) -> bool:
+        """Gemini 主窗口是否仍存在（应用被关闭/崩溃时返回 False）。"""
+        try:
+            return find_main_window() is not None
+        except Exception:
+            return True
+
+    def _detect_needs_attention(self) -> bool:
+        """启发式检测：对话是否停在「需要注意」（等待人工确认的卡片/提示）状态。"""
+        try:
+            doc = self._doc_text()[1]
+            if any(k in doc for k in ("需要注意", "要运行吗", "想要运行", "请求运行", "等待你确认", "等待你的确认")):
+                return True
+            att_buttons = {"允许", "始终允许", "允许一次", "拒绝", "批准", "确认运行", "同意", "继续运行", "Allow", "Always allow", "Deny"}
+            for n, _e in self._buttons():
+                if (n or "").strip() in att_buttons:
+                    return True
+        except Exception:
+            pass
+        return False
 
     # ---------------------------- 状态快照 ---------------------------- #
 
@@ -892,9 +938,18 @@ class NativeGemini:
 
 
     def verify_fingerprint(self, fingerprint: str, timeout: float = 15.0) -> None:
-        """校验应用当前展示的对话是否包含该指纹（用于 app-<task_id> 续聊）。"""
+        """校验应用当前展示的对话是否包含该指纹（用于 app-<task_id> 续聊）。
+        持续找不到 → 抛 ConvLost（退出码 19：会话失联）；应用被关闭/崩溃 → 抛 PageNotReady。"""
         deadline = time.monotonic() + timeout
+        missing_since = 0.0
         while time.monotonic() < deadline:
+            if not self._app_alive():
+                if not missing_since:
+                    missing_since = time.monotonic()
+                elif time.monotonic() - missing_since >= 1.5:
+                    raise PageNotReady("Gemini 应用已关闭或崩溃（主窗口消失），无法续聊；请重新 dispatch 派发。")
+            else:
+                missing_since = 0.0
             title, txt = self._doc_text()
             pos = txt.rfind(fingerprint)
             if title.strip() != "Google Gemini" and pos >= 0:
@@ -904,7 +959,7 @@ class NativeGemini:
                     self.wait_idle(timeout=max(5.0, timeout))
                     return
             time.sleep(0.6)
-        raise ConvNotFound(f"Gemini 应用当前对话里找不到标记「{fingerprint}」及其后的回答，可能已切到别的对话或停在未发言的新对话；请重新 dispatch 派发。")
+        raise ConvLost(f"Gemini 应用当前对话里找不到标记「{fingerprint}」及其后的回答（可能已切到别的对话、会话被删除或停在未发言的新对话）；请重新 dispatch 派发。")
 
 
     # ---------------------------- 零弹窗纯后台（贴底显示 + 无焦点 UIA 输入） ---------------------------- #
@@ -1035,50 +1090,65 @@ class NativeGemini:
 
     def _set_prompt_value_bg(self, prompt: str, timeout: float | None = None) -> bool:
         """用 UIA ValuePattern.SetValue 写入提示词（无焦点、后台）。Chromium 的 SetValue 是异步的：
-        轮询回读输入框，直到与提示词一致且「发送」按钮出现。"""
-        edit = self._edit()
-        if edit is None:
-            return False
-        try:
-            vp = edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
-            vp.SetValue(prompt)
-        except Exception:
-            return False
-        self._guard_fg()
+        轮询回读输入框，直到与提示词一致且「发送」按钮出现；一直不生效时补发一次 SetValue 重试。"""
         if timeout is None:
-            timeout = min(120.0, 10.0 + len(prompt) / 70.0)
+            timeout = min(120.0, 12.0 + len(prompt) / 60.0)
         deadline = time.monotonic() + timeout
-        matched_at = 0.0
-        while time.monotonic() < deadline:
-            time.sleep(0.25)
-            val, blank = self._value()
-            if not blank and _prompt_matches(val, prompt):
-                matched_at = matched_at or time.monotonic()
-                _n, btn = self._find_send_button()
-                if btn is not None:
-                    return True
-                if time.monotonic() - matched_at > 6.0:
+        for attempt in range(2):
+            edit = self._edit()
+            if edit is None:
+                time.sleep(0.3)
+                continue
+            try:
+                vp = edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+                vp.SetValue(prompt)
+            except Exception:
+                if attempt == 1:
                     return False
-            elif matched_at and time.monotonic() - matched_at > 6.0:
-                return False
+                time.sleep(0.3)
+                continue
+            self._guard_fg()
+            matched_at = 0.0
+            # 第一轮至少给 8 秒（或总超时的一半），到点仍未生效则重新取输入框补发一次 SetValue
+            attempt_end = min(deadline, time.monotonic() + (max(8.0, timeout / 2.0) if attempt == 0 else timeout))
+            while time.monotonic() < attempt_end:
+                time.sleep(0.25)
+                val, blank = self._value()
+                if not blank and _prompt_matches(val, prompt):
+                    matched_at = matched_at or time.monotonic()
+                    _n, btn = self._find_send_button()
+                    if btn is not None:
+                        return True
+                    if time.monotonic() - matched_at > 6.0:
+                        return False
+                elif matched_at and time.monotonic() - matched_at > 6.0:
+                    return False
+            if matched_at:
+                return False  # 文本已写入但发送按钮迟迟不出现，重发 SetValue 也无益
         return False
 
-    def _clear_prompt_bg(self, timeout: float = 8.0) -> bool:
-        """后台清空输入框（SetValue("")）并等回读为空。"""
-        edit = self._edit()
-        if edit is None:
-            return False
-        try:
-            vp = edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
-            vp.SetValue("")
-        except Exception:
-            return False
+    def _clear_prompt_bg(self, timeout: float = 10.0) -> bool:
+        """后台清空输入框（SetValue("")），回读为空才算成功；异步延迟时补发一次。"""
         deadline = time.monotonic() + timeout
+        attempt_end = min(deadline, time.monotonic() + max(3.0, timeout / 2.0))
+        edit = self._edit()
+        if edit is not None:
+            with contextlib.suppress(Exception):
+                vp = edit.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+                vp.SetValue("")
         while time.monotonic() < deadline:
             time.sleep(0.25)
             _val, blank = self._value()
             if blank:
                 return True
+            if time.monotonic() >= attempt_end:
+                # 补发一次（重新取输入框，防止元素已重建）
+                edit2 = self._edit()
+                if edit2 is not None:
+                    with contextlib.suppress(Exception):
+                        vp2 = edit2.GetCurrentPattern(10002).QueryInterface(self.UIA.IUIAutomationValuePattern)
+                        vp2.SetValue("")
+                attempt_end = deadline + 1.0
         return False
 
     # ---------------------------- 输入与发送 ---------------------------- #
@@ -1211,7 +1281,8 @@ class NativeGemini:
         """
         say(f"后台键入提示词（{len(prompt)} 字符，无焦点）…")
         if not self._set_prompt_value_bg(prompt):
-            self._clear_prompt_bg(timeout=4.0)
+            if not self._clear_prompt_bg(timeout=12.0):
+                raise SendFailed("后台写入未生效且无法确认输入框已清空（未发送；请先检查 Gemini 应用输入框状态后重新派发）")
             say("后台写入未生效，改用旧通道…")
             return False
         self._guard_fg()
@@ -1222,24 +1293,71 @@ class NativeGemini:
             self._clear_prompt_bg(timeout=6.0)
             say("找不到「发送」按钮，改用旧通道…")
             return False
-        try:
-            btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
-        except Exception:
-            self._clear_prompt_bg(timeout=6.0)
-            say("后台点击「发送」失败，改用旧通道…")
-            return False
-        self._guard_fg()
+
+        def _fire(attempt_no: int) -> None:
+            """点击/Invoke 发送按钮；偶数次用 Invoke，奇数次用 PostMessage 后台点击（互补重试）。"""
+            nonlocal btn
+            _n2, b2 = self._find_send_button()
+            if b2 is not None:
+                btn = b2
+            if btn is None:
+                return
+            if attempt_no % 2 == 1:
+                try:
+                    btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+                except Exception:
+                    self._bg_click_element(btn)
+            else:
+                if not self._bg_click_element(btn):
+                    try:
+                        btn.GetCurrentPattern(10000).QueryInterface(self.UIA.IUIAutomationInvokePattern).Invoke()
+                    except Exception:
+                        pass
+            self._guard_fg()
+
         say("已点击发送（后台），确认消息进入对话…")
-        # 应用处理发送有延迟（实测可达数秒），给足 25 秒再判定是否发出
-        probe_end = time.monotonic() + 25.0
-        while time.monotonic() < probe_end:
+        _fire(1)
+        last_retry = time.monotonic()
+        # 应用处理发送有延迟（实测可达数秒），给足 30 秒再判定是否发出；
+        # 若轮询发现输入框里仍是原草稿（且「发送」按钮还在），说明刚才的 Invoke/点击没生效——草稿还在可安全重试，不会重复发送。
+        deadline = time.monotonic() + 30.0
+        attempts = 1
+        cur = pre
+        while time.monotonic() < deadline:
             cur = self.snapshot()
             if cur["doc_len"] != pre_len:
                 return True
-            time.sleep(0.25)
+            still_draft = (not cur.get("blank")) and _prompt_matches(cur.get("composer") or "", prompt)
+            if still_draft and attempts < 3 and (time.monotonic() - last_retry) >= 2.5:
+                attempts += 1
+                last_retry = time.monotonic()
+                say(f"发送尚未生效（输入框仍是草稿），后台重试第 {attempts - 1} 次…")
+                _fire(attempts)
+            time.sleep(0.4)
+        if (not cur.get("blank")) and _prompt_matches(cur.get("composer") or "", prompt):
+            raise SendFailed(
+                "后台发送未生效：已重试 3 次，输入框里仍是草稿（未发送、无重复发送风险）；请检查 Gemini 应用界面状态后重新派发。"
+            )
         raise SendFailed("已点击发送按钮但未确认消息进入对话（MAYBE_SENT：可能已发送成功，请先检查应用当前对话再决定是否重派）")
 
     def _submit(self, prompt: str, say, *, keep_visible: bool = False) -> None:
+        """发送包装：调用 _submit_dispatch 并把本次 dispatch 的耗时/是否超时记入自愈指标。"""
+        t0 = time.monotonic()
+        ok_flag = False
+        timeout_flag = False
+        try:
+            self._submit_dispatch(prompt, say, keep_visible=keep_visible)
+            ok_flag = True
+        except SendFailed:
+            timeout_flag = True
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                import gd_heal
+
+                gd_heal.record_metric("dispatch", time.monotonic() - t0, ok=ok_flag, timeout=timeout_flag)
+
+    def _submit_dispatch(self, prompt: str, say, *, keep_visible: bool = False) -> None:
         """把提示词送进 Gemini 并发送。
 
         默认走零弹窗纯后台通道（UIA ValuePattern.SetValue 写入 + Invoke「发送」按钮，不抢前台、不动键鼠/剪贴板）；
@@ -2163,8 +2281,16 @@ class NativeGemini:
             self.attach_folder(mount_path)
 
     def ask_task(self, prompt: str, result_path, *, timeout_sec: float = 900.0, poll_sec: float = 1.0, on_sent=None, log=None, steer_file: str = "") -> dict:
-        """任务模式：发送提示词后等待 Gemini 自己把成果写进 result.md（末行 DONE）。"""
+        """任务模式：发送提示词后等待 Gemini 自己把成果写进 result.md（末行 DONE）。
+
+        自愈相关：
+          · 等待期间阻止系统休眠（keep_awake）；
+          · 应用被关闭/崩溃（主窗口消失）→ 立即抛 PageNotReady，不再空等；
+          · 对话提前停顿（不在生成且长时间无任何进展）→ 抛 TaskStalled（退出码 16，可续跑）；
+          · 停在「需要注意」（等待人工确认）超阈值 → 抛 NeedsAttention（退出码 17）。
+        """
         from pathlib import Path
+        import gd_heal
 
         say = log or self.log
         say(f"任务模式发送任务书指令（{len(prompt)} 字符）…")
@@ -2182,48 +2308,101 @@ class NativeGemini:
             rp = Path(result_path)
             sent_at = time.monotonic()
             deadline = sent_at + timeout_sec
+            stall_sec = gd_heal.task_idle_stall_sec()
+            att_sec = gd_heal.needs_attention_fail_sec()
+            last_progress = sent_at
             last_report = 0.0
             last_doc_len = -1
+            last_size = -1
             max_bytes = 0
-            while time.monotonic() < deadline:
-                steer = self._consume_steer_file(steer_file)
-                if steer:
-                    say("检测到中途插话文件，停止当前生成并发送新指令…")
-                    self.interject(steer, say)
-                    say("中途指令已发出，继续等待 result.md…")
-                    last_report = 0.0
-                # 文件为准（与原版契约一致）
-                if rp.is_file():
-                    try:
-                        raw = rp.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        raw = ""
-                    size = len(raw.encode("utf-8", errors="replace"))
-                    if size > max_bytes:
-                        max_bytes = size
-                    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-                    if lines and lines[-1].strip("`*_ \t\r") == "DONE":
-                        say(f"result.md 已完成（{len(lines)} 行，{size} 字节）")
-                        return {"text": raw.strip() + "\n", "conv_id": "", "title": self.snapshot()["title"], "ui": "native-task", "already_written": True}
-                now = time.monotonic()
-                if now - last_report >= 10.0:
-                    last_report = now
+            att_since = 0.0
+            last_att_check = 0.0
+            missing_since = 0.0
+            with gd_heal.keep_awake(log=say):
+                while time.monotonic() < deadline:
+                    now = time.monotonic()
+                    if not self._app_alive():
+                        if not missing_since:
+                            missing_since = now
+                        elif now - missing_since >= 1.5:
+                            raise PageNotReady("Gemini 应用已关闭或崩溃（主窗口消失），已中止等待；不会强行重新拉起应用。")
+                    else:
+                        missing_since = 0.0
+                    steer = self._consume_steer_file(steer_file)
+                    if steer:
+                        say("检测到中途插话文件，停止当前生成并发送新指令…")
+                        self.interject(steer, say)
+                        say("中途指令已发出，继续等待 result.md…")
+                        last_report = 0.0
+                        last_progress = time.monotonic()
+                        att_since = 0.0
+                    # 文件为准（与原版契约一致）
+                    raw = ""
+                    if rp.is_file():
+                        try:
+                            raw = rp.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            raw = ""
+                        size = len(raw.encode("utf-8", errors="replace"))
+                        if size > max_bytes:
+                            max_bytes = size
+                        if size != last_size:
+                            last_size = size
+                            last_progress = now
+                        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                        if lines and lines[-1].strip("`*_ \t\r") == "DONE":
+                            say(f"result.md 已完成（{len(lines)} 行，{size} 字节）")
+                            return {"text": raw.strip() + "\n", "conv_id": "", "title": self.snapshot()["title"], "ui": "native-task", "already_written": True}
+                    else:
+                        last_size = -1
                     try:
                         st = self.snapshot()
-                        doc_len = st["doc_len"]
-                        tail = st["doc"].replace("\n", " ")[-90:]
                     except Exception:
-                        doc_len, tail = last_doc_len, ""
-                    say(f"  任务进行中… 已跑 {fmt_elapsed(now - sent_at)} · result.md {max_bytes} 字节 · 界面：{tail}")
-                time.sleep(poll_sec)
+                        st = None
+                    if st is not None:
+                        if st["doc_len"] != last_doc_len:
+                            last_doc_len = st["doc_len"]
+                            last_progress = now
+                        stop_now = bool(st["stop"])
+                    else:
+                        stop_now = True
+                    # 「需要注意」(等待人工确认) 检测：每 2 秒扫一次，持续超阈值即交回（退出码 17）
+                    if now - last_att_check >= 2.0:
+                        last_att_check = now
+                        if self._detect_needs_attention():
+                            if not att_since:
+                                att_since = now
+                                say("检测到对话停在「需要注意」（等待人工确认），持续观察中…")
+                        else:
+                            att_since = 0.0
+                    if att_since and (now - att_since) >= att_sec:
+                        raise NeedsAttention(
+                            f"对话停在「需要注意」（等待人工确认）已超过 {att_sec:.0f}s，自动交回；请检查 Gemini 应用里是否有未确认的卡片（result.md 已写 {max_bytes} 字节）。"
+                        )
+                    # 提前停顿：不在生成状态且长时间无任何进展（界面与 result.md 都不动）→ 退出码 16
+                    if (not stop_now) and (not att_since) and (now - last_progress) >= stall_sec:
+                        raise TaskStalled(
+                            f"对话提前停顿：已 {stall_sec:.0f}s 无任何进展且 result.md 未出现 DONE（已写 {max_bytes} 字节）。可先读 result.md，再重新派发续跑（同任务目录保留）。"
+                        )
+                    if now - last_report >= 10.0:
+                        last_report = now
+                        if st is not None:
+                            doc_len = st["doc_len"]
+                            tail = st["doc"].replace("\n", " ")[-90:]
+                        else:
+                            doc_len, tail = last_doc_len, ""
+                        say(f"  任务进行中… 已跑 {fmt_elapsed(now - sent_at)} · result.md {max_bytes} 字节 · 界面：{tail}")
+                    time.sleep(poll_sec)
 
-            # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
-            raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
+                # 超时：保留 Gemini 已写的部分 result.md（不覆盖）
+                raise ReplyTimeout(f"等待 Gemini 任务写出 result.md 超时（{timeout_sec:.0f}s，已写 {max_bytes} 字节）", partial="")
         finally:
             if bg:
                 self._finish_wait()
 
     def ask(self, prompt: str, *, timeout_sec: float = 900.0, stable_sec: float = 2.0, poll_sec: float = 0.8, on_sent=None, log=None, marker: str = "", steer_file: str = "") -> dict:
+        import gd_heal
+
         say = log or self.log
         self._submit(prompt, say, keep_visible=True)
         try:
@@ -2239,47 +2418,56 @@ class NativeGemini:
             last_sig = ""
             last_change = time.monotonic()
             max_len = 0
-            while time.monotonic() < deadline:
-                steer = self._consume_steer_file(steer_file)
-                if steer:
-                    say("检测到中途插话文件，停止当前生成并发送新指令…")
-                    self.interject(steer, say)
-                    say("中途指令已发出，继续等待回答…")
-                    last_sig = ""
-                    last_change = time.monotonic()
-                    continue
-                cur = self.snapshot()
-                if cur["stop"]:
-                    sig = f"{cur['doc_len']}:stop"
+            missing_since = 0.0
+            with gd_heal.keep_awake(log=say):
+                while time.monotonic() < deadline:
+                    if not self._app_alive():
+                        if not missing_since:
+                            missing_since = time.monotonic()
+                        elif time.monotonic() - missing_since >= 1.5:
+                            raise PageNotReady("Gemini 应用已关闭或崩溃（主窗口消失），已中止等待；不会强行重新拉起应用。")
+                    else:
+                        missing_since = 0.0
+                    steer = self._consume_steer_file(steer_file)
+                    if steer:
+                        say("检测到中途插话文件，停止当前生成并发送新指令…")
+                        self.interject(steer, say)
+                        say("中途指令已发出，继续等待回答…")
+                        last_sig = ""
+                        last_change = time.monotonic()
+                        continue
+                    cur = self.snapshot()
+                    if cur["stop"]:
+                        sig = f"{cur['doc_len']}:stop"
+                        if sig != last_sig:
+                            last_sig = sig
+                            last_change = time.monotonic()
+                        if cur["doc_len"] > max_len:
+                            max_len = cur["doc_len"]
+                            say(f"  生成中… 页面文本 {max_len} 字符")
+                        time.sleep(poll_sec)
+                        continue
+                    sig = f"{cur['doc_len']}"
                     if sig != last_sig:
                         last_sig = sig
                         last_change = time.monotonic()
-                    if cur["doc_len"] > max_len:
-                        max_len = cur["doc_len"]
-                        say(f"  生成中… 页面文本 {max_len} 字符")
+                        if cur["doc_len"] > max_len:
+                            max_len = cur["doc_len"]
+                        time.sleep(poll_sec)
+                        continue
+                    elapsed = time.monotonic() - sent_at
+                    if elapsed >= 2.2 and (time.monotonic() - last_change) >= stable_sec:
+                        has_ans, answer = _reply_after_marker(cur["doc"], marker)
+                        if has_ans and answer:
+                            return {"text": answer.strip() + "\n", "conv_id": "", "title": cur["title"], "ui": "native"}
+                        # 可能刚发出/还在收尾，继续等
                     time.sleep(poll_sec)
-                    continue
-                sig = f"{cur['doc_len']}"
-                if sig != last_sig:
-                    last_sig = sig
-                    last_change = time.monotonic()
-                    if cur["doc_len"] > max_len:
-                        max_len = cur["doc_len"]
-                    time.sleep(poll_sec)
-                    continue
-                elapsed = time.monotonic() - sent_at
-                if elapsed >= 2.2 and (time.monotonic() - last_change) >= stable_sec:
-                    has_ans, answer = _reply_after_marker(cur["doc"], marker)
-                    if has_ans and answer:
-                        return {"text": answer.strip() + "\n", "conv_id": "", "title": cur["title"], "ui": "native"}
-                    # 可能刚发出/还在收尾，继续等
-                time.sleep(poll_sec)
 
-            try:
-                _ok, partial = _reply_after_marker(self.snapshot()["doc"], marker)
-            except Exception:
-                partial = ""
-            raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)
+                try:
+                    _ok, partial = _reply_after_marker(self.snapshot()["doc"], marker)
+                except Exception:
+                    partial = ""
+                raise ReplyTimeout(f"等待 Gemini 应用回答超时（{timeout_sec:.0f}s），已有 {len(partial)} 字符输出", partial=partial)
         finally:
             self._finish_wait()
 

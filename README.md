@@ -82,6 +82,7 @@ python geminidock.py --dir "D:\my-project" --brief "D:\my-project\brief.md"
 | `--model <名称>` | 指定模型：native 支持 `自动` / `Helium` / `Neon` / `Carbon`（别名 `auto/自动/默认`、`helium/日常`、`neon/深入`、`carbon/代码`，大小写不敏感）；web 为实验性最佳努力 |
 | `--conv-title <标题>` | 派发/追问完成后把当前侧栏对话重命名为该标题（≤28 字，失败只警告不影响结果），同时写入任务元数据 |
 | `--steer-file <路径>` | 中途插话信号文件：运行期间向该文件写入非空文本，会停止当前生成并发送新指令（消费后删除文件） |
+| `--quality-gate` | 交回自检：任务完成后机检 `result.md`（首行状态 / 五段式章节 / 验收文件 / 验证证据），不达标自动追问最多 2 轮，仍不达标降级为 `状态: partial`（也可用环境变量或任务书约定自动启用，见第 3 节） |
 | `--line` / `--app-tag` | 记录到任务元数据的线名 / 4 位短编号（不改应用界面） |
 
 其他子命令：
@@ -104,6 +105,7 @@ python geminidock.py conv-health --conv-id <id> [--json]            # 检查 con
 python geminidock.py conv-activity --conv-id <id>                   # 当前任务活动快照 JSON
 python geminidock.py rename-conv --conv-id <id> --title <新标题>    # 重命名侧栏对话（≤28 字；依靠记录的原标题或作为最近任务定位）
 python geminidock.py dismiss-backup-prompt                          # 无操作（Windows 应用无备份上限卡片），输出 JSON ok
+python geminidock.py dismiss-maybe-sent [--dir <项目目录>] [--json]  # 清除 MAYBE_SENT 跨调用防重派拦截（省略 --dir 清全部）
 python geminidock.py pool-status                                    # 单窗口模型无持久池：输出说明并退出 0
 python geminidock.py pool-free --dir <项目目录> [--json]             # 目录已连接且当前无任务运行时 idle=1（单槽位语义）
 python geminidock.py prepare-pool --dir <父目录> [--count N]         # 校验目录已连接并提示无需预建槽位（--count 忽略）
@@ -136,6 +138,44 @@ python geminidock.py models         # 先看可选：自动 / Helium / Neon / Ca
 - 若桌面处于**锁屏**状态，界面可能不刷新导致切换校验失败（会明确报错提示解锁后重试）。
 - **Neon 较慢**：实测同一环境下默认模型 10–50 秒出结果，Neon 首次回答约 5–6 分钟（深度思考）；用默认 15 分钟超时即可，临时调小 `--timeout`（如 2 分钟）可能被截断。
 - 未传 `--model` 时可设环境变量 `GEMINIDOCK_MODEL` 作为默认值。
+
+### 长任务自愈、交回自检与防重派（v0.9.0）
+
+**长任务自愈**（每次派发/追问开始前、持有派发锁时自动执行）：
+
+- **健康指标**：`<状态目录>\native_metrics.jsonl` 记录每次附着/首读（probe）与发送（dispatch）的耗时、成功/超时；`app_health.json` 记录最近一次自动重启；`alerts.jsonl` 记录自愈事件。重启后旧指标不再计入慢判定。
+- **慢/卡判定**：最近 5 次 probe 耗时中位数 > 15s，或连续 2 次发送超时/未确认 → 判定应用变慢/卡死。
+- **故障重启**：命中慢/卡判定时，若输入框有未发送草稿先备份到 `draft-backups/`，然后重启 `Gemini.exe`（`WM_CLOSE` → 等待退出/超时兜底强杀 → 重新启动 → 探活 → 压回最小化、还原用户前台窗口）。两次自动重启至少间隔 30 分钟。
+- **主动预防重启**：`Gemini.exe` 连续运行 ≥ 20 小时且当前无运行中任务、输入框无草稿时，在下次派发前自动重启一次（应用长时间运行后变慢的兜底）。重启后若应用自己恢复了上次会话的残留草稿，会备份到 `draft-backups/` 再清空，避免后续派发被草稿保护拦截。
+- **等待期间的守护**：
+  - 防休眠：长任务等待期间用 `SetThreadExecutionState(ES_SYSTEM_REQUIRED)` 阻止系统自动休眠（`GEMINIDOCK_NO_KEEP_AWAKE=1` 可关闭）；
+  - 客户端关闭/崩溃：等待循环发现主窗口消失约 1.5s 内立即中止（退出码 11），**不会**在用户手动关闭后强行重新拉起；
+  - 对话提前停顿：任务模式不在生成状态且 120s 内界面与 `result.md` 都没进展 → 自动续跑 1 次（新开任务对话指向同一任务目录与已有 `result.md`）；续跑后仍停顿 → 退出码 **16**；
+  - 停在「需要注意」（等待人工确认卡片）超过 300s → 退出码 **17**；
+  - 续聊时当前对话找不到任务标记（会话被删/切走/应用重启后失联）→ 退出码 **19**。
+- 关闭/调参环境变量：`GEMINI_APP_RUN_DISABLE_AUTO_RESTART=1`（关闭自动重启）、`GEMINI_APP_RUN_ENABLE_AUTO_RESTART=1`（强制开启）、`GEMINI_APP_RESTART_COOLDOWN_SECS`（默认 1800）、`GEMINI_APP_MAX_UPTIME_SECS`（默认 72000）、`GEMINI_APP_SLOW_PROBE_MEDIAN_SEC`（默认 15）、`GEMINIDOCK_TASK_IDLE_STALL_SEC`（默认 120）、`GEMINI_APP_NEEDS_ATTENTION_FAIL_SECS` / `GEMINIDOCK_NEEDS_ATTENTION_SEC`（默认 300）。
+
+**交回自检 `--quality-gate`**：
+
+- 启用方式（任一）：传 `--quality-gate`；或设 `GEMINI_APP_QUALITY_GATE=1`（`=0` 强制关闭）；或任务书里出现约定文字 `状态: ok|partial|blocked`（自动启用）。
+- 机检 4 项：① 首行是 `状态: ok|partial|blocked`；② 含五段式章节 `结果 / 改动 / 验证 / 没做完 / 要我接手`；③ 任务书「`## 怎么算过` / `## 验收标准` / `## 验收`」里用反引号点名的文件真实存在（跳过 `brief.md` / `result.md`）；④ 验收段提到测试/通过时，「验证」段必须有具体数字或命令证据。
+- 不达标时去掉 `result.md` 末行 `DONE` → 自动追问（最多 2 轮）：任务模式走新任务对话更新 `.gemini-task/<id>/result.md`；对话模式在同一对话要求重发完整五段式回答。仍不达标 → 首行降级为 `状态: partial` 并追加 `[自动自检降级]` 说明 + `DONE`，任务仍算完成（退出 0），元数据 `quality_gate / quality_passed / quality_rounds / quality_downgraded / quality_issues`。
+- 仅 native 后端支持（web 后端会提示并忽略）。任务书写法示例：
+
+```markdown
+写完后把结果写入交回格式，首行必须是 状态: ok|partial|blocked，并包含以下章节：
+## 结果
+## 改动
+## 验证
+## 没做完
+## 要我接手
+
+## 怎么算过
+- `out/report.txt` 存在
+- 运行 `python -m pytest` 通过（验证段给出通过数量）
+```
+
+**`MAYBE_SENT` 跨调用防重派**：某目录上一次派发/追问已经点击发送但未确认送达（`MAYBE_SENT`）时，会在 `<状态目录>\maybe-sent\` 落下拦截标记；之后对**同一目录**的 `run` 会直接以退出码 14 拒绝，避免把同一任务发给多个对话。确认应用里是否已收到该任务后，用 `python geminidock.py dismiss-maybe-sent --dir <目录>`（或 `--json`）清除拦截；若发现原任务其实已完成，也会自动解除。
 
 ### native 后端的界面行为（如实说明）
 
@@ -185,11 +225,14 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 |---|---|
 | `0` | 成功，stdout 末行是 `result.md` 绝对路径 |
 | `2` | 参数错误（目录/任务书/附件不存在、`--native-mode task` 但目录不在已连接文件夹内等） |
-| `11` | 浏览器/桌面应用不可用、未登录、页面异常 |
+| `11` | 浏览器/桌面应用不可用、未登录、页面异常；native 等待期间检测到 Gemini 应用被关闭或崩溃（主窗口消失）也以 11 立即中止（不强行重新拉起） |
 | `12` | 会话或任务模式准备失败（无法新建对话 / 切换任务模式 / 附加文件夹） |
 | `13` | 指定对话不存在（或与后端不匹配）/ 目录未连接（resolve-mount 以外的命令） |
-| `14` | 写入或发送提示词失败；若错误信息含 `MAYBE_SENT`，表示已按回车但未确认送达，任务元数据会标记 `maybe_sent: true`，请先检查应用当前对话，不要直接重派 |
+| `14` | 写入或发送提示词失败；若错误信息含 `MAYBE_SENT`，表示已点击发送但未确认送达，任务元数据会标记 `maybe_sent: true`，且同目录后续派发会被拦截（用 `dismiss-maybe-sent` 清除）；请先检查应用当前对话，不要直接重派 |
+| `16` | 任务模式对话提前停顿（不在生成且 120s 无任何进展），自动续跑 1 次后仍未出现 `DONE`（与总超时 124 区分）；先读已生成的 `result.md` 再重派/追问 |
+| `17` | 对话停在「需要注意」（等待人工确认）超过 300s 自动交回；检查应用里是否有未确认的卡片 |
 | `18` | `conv-health` / `conv-activity` 判断会话不健康（仍在运行 / 失败 / 找不到） |
+| `19` | 续聊目标会话失联（当前对话找不到任务标记，可能切走对话/会话被删/应用重启后未恢复）；请重新 dispatch |
 | `124` | 超时（已生成的部分正文 / Gemini 已写的部分 `result.md` 保留，不含 `DONE`） |
 | `130` | 中断 |
 
@@ -227,6 +270,15 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 | `GEMINIDOCK_BASE_URL` | `https://gemini.google.com` | web 站点地址（自测 mock 用） |
 | `GEMINIDOCK_BIN` | 同目录 `geminidock.py` | `mcp_server.py` 调用的 CLI 路径 |
 | `GEMINIDOCK_DEBUG_STACK` | 空 | 设为 `1` 或文件路径：每 8 秒 dump 全部线程栈（排查卡住用） |
+| `GEMINI_APP_QUALITY_GATE` / `GEMINIDOCK_QUALITY_GATE` | 空 | 交回自检开关：`1` 启用、`0` 强制关闭（覆盖任务书约定）；也可直接传 `--quality-gate` |
+| `GEMINI_APP_RUN_DISABLE_AUTO_RESTART` | 空 | 设为 `1` 关闭长任务自愈的自动重启（慢判定/20h 主动预防都不再触发） |
+| `GEMINI_APP_RUN_ENABLE_AUTO_RESTART` | 空 | 设为 `1` 强制开启自动重启 |
+| `GEMINI_APP_RESTART_COOLDOWN_SECS` | `1800` | 两次自动重启的最小间隔（秒） |
+| `GEMINI_APP_MAX_UPTIME_SECS` | `72000` | 主动预防重启的运行时长阈值（秒，默认 20h） |
+| `GEMINI_APP_SLOW_PROBE_MEDIAN_SEC` | `15` | 慢判定阈值：最近 5 次附着/首读耗时中位数超过即判慢（秒） |
+| `GEMINIDOCK_TASK_IDLE_STALL_SEC` | `120` | 任务模式「对话提前停顿」判定（秒，无进展且不在生成）；触发后自动续跑 1 次，再停顿退出 16 |
+| `GEMINI_APP_NEEDS_ATTENTION_FAIL_SECS` / `GEMINIDOCK_NEEDS_ATTENTION_SEC` | `300` | 「需要注意」（等人工确认）持续多少秒后退出 17 |
+| `GEMINIDOCK_NO_KEEP_AWAKE` | 空 | 设为 `1` 关闭长任务等待期间的防休眠（默认用 `SetThreadExecutionState` 阻止系统休眠） |
 
 ## 9. 已知限制
 
@@ -238,7 +290,9 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 - 依赖应用的经典 Angular 界面文案（「发起新对话」「任务」「文件夹」「描述任务」「为 Gemini 输入提示」「发送」「停止回答」「Gemini 说」）；若应用换成新版 React 界面或改文案，需要更新 `gd_native.py`。先用 `python geminidock.py check --backend native` 确认。
 - 零弹窗纯后台依赖 UIA `ValuePattern.SetValue` / `Invoke` / `PostMessage` 后台点击；某一步不响应时会自动回退旧的前台方案（行为同 v0.7：窗口短暂前置、真实鼠标点击）。若频繁回退，可设 `GEMINIDOCK_NATIVE_FOREGROUND=1` 固定旧行为并附日志排查。
 - 不支持 `--attach`（会警告并继续）。`--model` 支持 自动 / Helium / Neon / Carbon，见第 3 节「模型切换」；对话模式的「思考等级」子菜单未支持。
-- 原版高级能力中暂未实现：`--quality-gate` 质量门、20h 主动重启等长任务自愈、`pool` 多槽并发复用（当前为单槽就绪语义）、`connect-folder` 自动操作 Windows 文件夹选择框。
+- 原版高级能力中暂未实现：`pool` 多槽并发复用（Windows 单窗口模型，当前为单槽就绪语义；任务模式追问也因此改为新开任务对话）、`connect-folder` 自动操作 Windows 文件夹选择框、可选 Colab GPU / `desktop-commander` 扩展。长任务自愈（v0.9.0）在派发/追问开始前执行重启判断；任务进行中若应用被关闭/崩溃会立即中止（不强行拉起），不会中断当前任务做盘中重启。
+- 自动重启会重新启动 `Gemini.exe`：新窗口会短暂出现并压回最小化，随后把被抢的前台还给原窗口；若应用重启后恢复了上次会话的残留草稿，会先备份到 `draft-backups/` 再清空。
+- 长任务自愈的「需要注意」（退出 17）为启发式检测（按钮/文案含 允许/拒绝/需要注意 等），界面大改后可能需要调整 `_detect_needs_attention`。
 - 首次使用需联网自动安装 `comtypes` 到状态目录 `pylibs`。
 - 任务模式的「添加新文件夹」会弹系统文件夹选择框，本工具不自动处理 —— 请先在应用里手动连接一次文件夹。
 
@@ -254,7 +308,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 python tests/test_e2e.py
 ```
 
-用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 62 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
+用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 86 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检与降级 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
 
 ## 11. 文件清单
 
@@ -262,6 +316,8 @@ python tests/test_e2e.py
 geminidock-win/
 ├─ geminidock.py       # CLI 入口：派发/追问/check/login/status/close；后端与 native 模式选择
 ├─ gd_native.py        # native 后端：Gemini.exe + UI Automation（对话模式 / 任务模式+文件夹 / 零弹窗纯后台）
+├─ gd_heal.py          # 长任务自愈：健康指标、慢/卡判定、Gemini.exe 自动重启、防休眠
+├─ gd_quality.py       # 交回自检（--quality-gate）：result.md 机检、追问词与 partial 降级
 ├─ gd_cdp.py           # web 后端：零依赖 CDP 客户端（浏览器启动复用、最小 WebSocket、会话）
 ├─ gd_web.py           # web 后端：Gemini 网页驱动（双前端选择器、输入发送、等待、提取、断线重连）
 ├─ mcp_server.py       # stdio MCP 服务（dispatch / followup / status）

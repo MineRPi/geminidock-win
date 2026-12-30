@@ -32,7 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.8.0-win"
+VERSION = "0.9.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -190,6 +190,70 @@ def check_result_done(result_path: Path) -> tuple[bool, str]:
     if last.strip("`*_ \t\r") == "DONE":
         return True, "DONE"
     return False, f"result.md 已生成但尚未写完（当前末行：{last[:60]}）"
+
+
+MAYBE_SENT_DIR = STATE_DIR / "maybe-sent"
+
+
+def _maybe_sent_path(project_dir: Path) -> Path:
+    import hashlib
+
+    key = os.path.normcase(str(Path(project_dir).resolve()))
+    return MAYBE_SENT_DIR / (hashlib.sha1(key.encode("utf-8")).hexdigest()[:16] + ".json")
+
+
+def load_maybe_sent(project_dir: Path) -> dict:
+    return read_json(_maybe_sent_path(project_dir))
+
+
+def mark_maybe_sent(project_dir: Path, task_id: str, kind: str, conv_id: str, error: str) -> None:
+    """记录某目录上「发送未确认（MAYBE_SENT）」的拦截标记：跨调用防重派，直到用户 dismiss 或原任务确认完成。"""
+    with contextlib.suppress(OSError):
+        p = _maybe_sent_path(project_dir)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        save_json(
+            p,
+            {
+                "dir": str(Path(project_dir).resolve()),
+                "task_id": task_id,
+                "kind": kind,
+                "conv_id": conv_id,
+                "created_at": time.time(),
+                "error": error,
+            },
+        )
+
+
+def clear_maybe_sent(project_dir: Path) -> bool:
+    p = _maybe_sent_path(project_dir)
+    if p.exists():
+        with contextlib.suppress(OSError):
+            p.unlink()
+        return True
+    return False
+
+
+def cmd_dismiss_maybe_sent(args) -> int:
+    """清除 MAYBE_SENT 跨调用防重派拦截（指定 --dir 清该目录，省略则清全部）。"""
+    ensure_state_dirs()
+    cleared = 0
+    target = ""
+    if getattr(args, "dir", None):
+        p = Path(args.dir).expanduser().resolve()
+        target = str(p)
+        if clear_maybe_sent(p):
+            cleared = 1
+    elif MAYBE_SENT_DIR.is_dir():
+        for f in MAYBE_SENT_DIR.glob("*.json"):
+            with contextlib.suppress(OSError):
+                f.unlink()
+                cleared += 1
+    payload = {"ok": True, "cleared": cleared, "dir": target}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"已清除 MAYBE_SENT 防重派拦截 {cleared} 条" + (f"（{target}）" if target else ""))
+    return 0
 
 
 @contextlib.contextmanager
@@ -461,9 +525,85 @@ def _mount_for_dir(project_dir: Path) -> str:
         return ""
 
 
+def _record_probe_metric(elapsed: float, ok: bool = True) -> None:
+    """记录一次 native 附着/首读耗时，供长任务自愈的慢判定使用。"""
+    with contextlib.suppress(Exception):
+        import gd_heal
+
+        gd_heal.record_metric("probe", elapsed, ok=ok)
+
+
+def build_task_continue_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+    """任务模式「对话提前停顿」后的续跑指令：新开任务对话，指向同一任务目录接着补全。"""
+    proj_canon = os.path.realpath(str(project_dir))
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    same = os.path.normcase(mount_canon) == os.path.normcase(proj_canon)
+    rel_dir = "" if same else os.path.relpath(proj_canon, mount_canon).replace("\\", "/")
+    task_rel = f"{rel_dir}/.gemini-task/{task_id}" if rel_dir else f".gemini-task/{task_id}"
+    return (
+        f"【续跑】继续完成之前未完成的任务（任务 ID：{task_id}）。"
+        f"先读 {task_rel}/brief.md 和已经写好的 {task_rel}/result.md，"
+        f"不要重复已完成的内容，把剩余项做完并更新 {task_rel}/result.md，全部做完最后一行写 DONE。"
+        f"（独立新任务：忽略本对话此前所有历史消息，仅按 brief.md 与已有 result.md 续做）"
+    )
+
+
+def _run_quality_gate(gem, *, task_id, result_path: Path, brief_path: Path, project_dir: Path, native_task: bool, native_mount: str, want_model: str, args, timeout_sec: float, log_line) -> dict:
+    """交回自检（--quality-gate）：机检 result.md，不达标时自动追问补全（最多 2 轮），仍不达标降级为 状态: partial。"""
+    import gd_quality as gq
+
+    poll = max(0.3, float(getattr(args, "poll", 0) or DEFAULT_POLL_SEC))
+    rounds = 0
+    issues: list[str] = []
+    while True:
+        ok, issues = gq.check_result_quality(result_path, brief_path, project_dir)
+        if ok:
+            if rounds:
+                log_line(f"[{task_id}] 交回自检通过（追问 {rounds} 轮后满足规范）")
+            return {"enabled": True, "passed": True, "rounds": rounds, "issues": [], "downgraded": False}
+        if rounds >= gq.MAX_QUALITY_FOLLOWUPS:
+            gq.downgrade_result_to_partial(result_path, issues)
+            log_line(f"[{task_id}] [自动自检降级] 追问 {rounds} 轮后仍未满足：{'；'.join(issues)}；已将 result.md 首行降级为「状态: partial」并追加未过项说明")
+            return {"enabled": True, "passed": False, "rounds": rounds, "issues": issues, "downgraded": True}
+        rounds += 1
+        log_line(f"[{task_id}] 交回自检未过（{'；'.join(issues)}），追问第 {rounds}/{gq.MAX_QUALITY_FOLLOWUPS} 轮…")
+        gq.strip_trailing_done(result_path)
+        q_timeout = min(max(60.0, timeout_sec), 600.0)
+        if native_task:
+            gem.new_chat(timeout=min(30.0, q_timeout))
+            gem.setup_task_chat(native_mount)
+            if want_model:
+                with contextlib.suppress(Exception):
+                    gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
+            qprompt = gq.build_quality_followup_prompt(project_dir, native_mount, task_id, issues, rounds)
+            gem.ask_task(
+                qprompt,
+                result_path,
+                timeout_sec=q_timeout,
+                poll_sec=max(0.5, poll),
+                log=lambda m: log_line(f"[{task_id}] {m}"),
+            )
+        else:
+            qprompt = gq.build_quality_followup_chat_prompt(project_dir, task_id, issues, rounds)
+            qres = gem.ask(
+                qprompt,
+                timeout_sec=q_timeout,
+                stable_sec=2.0,
+                poll_sec=poll,
+                log=lambda m: log_line(f"[{task_id}] {m}"),
+                marker=f"任务 ID：{task_id}",
+            )
+            reply = (qres.get("text") or "").strip()
+            if not reply:
+                from gd_web import SendFailed
+
+                raise SendFailed("质量门追问后 Gemini 返回空回答")
+            result_path.write_text(reply + "\n\nDONE\n", encoding="utf-8")
+
+
 def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log_line, *, result_path=None, native_task=False, native_mount="") -> dict:
     from gd_native import NativeGemini
-    from gd_web import ConvNotFound, PageNotReady, SessionSetupError, WebError
+    from gd_web import ConvNotFound, PageNotReady, SessionSetupError, TaskStalled, WebError
 
     if attach:
         log_line(f"[{task_id}] [警告] 原生后端当前版本不支持 --attach，附件未上传")
@@ -473,14 +613,31 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
         or (os.environ.get("GEMINI_APP_DEFAULT_MODEL") or "").strip()
     )
 
+    # 长任务自愈：派发/追问开始前检查 Gemini 应用健康度与运行时长，必要时自动重启（含冷启动兜底）
+    try:
+        import gd_heal
+
+        heal = gd_heal.maybe_auto_restart(
+            trigger="followup" if conv_id else "dispatch",
+            log=lambda m: log_line(f"[{task_id}] {m}"),
+        )
+        if heal.get("restarted"):
+            update(app_restart=heal)
+    except Exception as exc:  # noqa: BLE001
+        log_line(f"[{task_id}] [自愈] 自检异常（忽略）：{exc}")
+
     log_line(f"[{task_id}] 连接 Gemini 桌面应用（Gemini.exe / UI Automation）…")
     gem = NativeGemini(log=lambda m: log_line(f"[{task_id}] {m}"))
+    _t_conn = time.monotonic()
     try:
         gem.connect(launch=True, timeout=45.0)
     except WebError:
+        _record_probe_metric(time.monotonic() - _t_conn, ok=False)
         raise
     except Exception as exc:
+        _record_probe_metric(time.monotonic() - _t_conn, ok=False)
         raise WebError(f"Gemini 桌面应用不可用：{exc}") from exc
+    _record_probe_metric(time.monotonic() - _t_conn, ok=True)
 
     def on_sent(st: dict) -> None:
         cid = f"app-{task_id}"
@@ -529,16 +686,33 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
         update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
         poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
         steer_file = (getattr(args, "steer_file", None) or "").strip()
+        project_dir_p = Path(str(result_path)).resolve().parent.parent.parent
+        brief_path_p = Path(str(result_path)).parent / "brief.md"
         if native_task:
-            res = gem.ask_task(
-                prompt,
-                result_path,
-                timeout_sec=timeout_sec,
-                poll_sec=max(0.5, poll),
-                on_sent=on_sent,
-                log=lambda m: log_line(f"[{task_id}] {m}"),
-                steer_file=steer_file,
-            )
+            def _ask_task_once(_prompt, _on_sent):
+                return gem.ask_task(
+                    _prompt,
+                    result_path,
+                    timeout_sec=timeout_sec,
+                    poll_sec=max(0.5, poll),
+                    on_sent=_on_sent,
+                    log=lambda m: log_line(f"[{task_id}] {m}"),
+                    steer_file=steer_file,
+                )
+
+            try:
+                res = _ask_task_once(prompt, on_sent)
+            except TaskStalled as exc:
+                # 对话提前停顿：自动续跑 1 次（新开任务对话，指向同一任务目录/已完成部分）；再停顿则抛 16 交回
+                log_line(f"[{task_id}] 对话提前停顿（{exc}），自动续跑 1 次…")
+                update(continue_count=1)
+                gem.new_chat(timeout=min(30.0, timeout_sec))
+                gem.setup_task_chat(native_mount)
+                if want_model:
+                    with contextlib.suppress(Exception):
+                        gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
+                cont_prompt = build_task_continue_prompt(project_dir_p, native_mount, task_id)
+                res = _ask_task_once(cont_prompt, None)
         else:
             res = gem.ask(
                 prompt,
@@ -550,6 +724,51 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
                 marker=f"任务 ID：{task_id}",
                 steer_file=steer_file,
             )
+        # 确保 result.md 已落盘（交回自检要读取；任务模式由 Gemini 自己写，对话模式由宿主写）
+        rp = Path(str(result_path))
+        if not res.get("already_written"):
+            rp.write_text((res.get("text") or "").strip() + "\n\nDONE\n", encoding="utf-8")
+            res["already_written"] = True
+        # 交回自检（--quality-gate / 环境变量 / 任务书「状态: ok|partial|blocked」约定）
+        try:
+            import gd_quality as gq
+
+            quality_on = gq.should_enable_quality_gate(args, brief_path_p)
+        except Exception:  # noqa: BLE001
+            quality_on = False
+        if quality_on:
+            qinfo = _run_quality_gate(
+                gem,
+                task_id=task_id,
+                result_path=rp,
+                brief_path=brief_path_p,
+                project_dir=project_dir_p,
+                native_task=native_task,
+                native_mount=native_mount,
+                want_model=want_model,
+                args=args,
+                timeout_sec=timeout_sec,
+                log_line=log_line,
+            )
+            res["quality_gate"] = qinfo
+            update(
+                quality_gate=True,
+                quality_passed=bool(qinfo.get("passed")),
+                quality_rounds=int(qinfo.get("rounds") or 0),
+            )
+            if qinfo.get("downgraded"):
+                update(quality_downgraded=True, quality_issues=qinfo.get("issues") or [])
+            # 最终 result.md 为准（质量门可能已追问补全或降级改写）
+            with contextlib.suppress(OSError):
+                final_txt = rp.read_text(encoding="utf-8", errors="replace")
+                flines = final_txt.rstrip().splitlines()
+                while flines and not flines[-1].strip():
+                    flines.pop()
+                if flines and flines[-1].strip().strip("`*_ \t\r") == "DONE":
+                    flines.pop()
+                body = "\n".join(flines).strip()
+                if body:
+                    res["text"] = body + "\n"
         res["conv_id"] = f"app-{task_id}"
         if model_label:
             res["model_label"] = model_label
@@ -650,6 +869,20 @@ def cmd_run(args) -> int:
         native_task = (want_mode == "task") or (want_mode == "auto" and bool(native_mount))
 
     ensure_state_dirs()
+    # MAYBE_SENT 跨调用防重派：同目录上次发送未确认且尚未处理时，拒绝再次派发（避免同一任务被发进多个对话）
+    pending_ms = load_maybe_sent(project_dir)
+    if pending_ms:
+        pms_tid = str(pending_ms.get("task_id") or "")
+        pms_meta = read_json(TASKS_DIR / f"{pms_tid}.json") if pms_tid else {}
+        if pms_meta.get("status") == "completed":
+            clear_maybe_sent(project_dir)
+        else:
+            age = fmt_duration(time.time() - float(pending_ms.get("created_at") or time.time()))
+            eprint(f"错误（退出码 14 · MAYBE_SENT 防重派）：目录 {project_dir} 上一次发送未确认（任务 {pms_tid or '未知'}，{age}前）。")
+            eprint("  请先检查 Gemini 应用当前对话确认是否已收到该任务；确认已处理或确认未发送后，执行：")
+            eprint(f"    python geminidock.py dismiss-maybe-sent --dir \"{project_dir}\"")
+            eprint("  清除拦截后再重新派发（原任务可用 status / --conv-id 查看）。")
+            return 14
     task_id, task_dir = create_task_dir(project_dir)
     (task_dir / "brief.md").write_text(brief_text + "\n", encoding="utf-8")
     if backend == "native" and native_task:
@@ -666,6 +899,12 @@ def cmd_run(args) -> int:
             else build_dispatch_prompt(project_dir, task_id, brief_text, attach)
         )
     (task_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+    if backend == "web":
+        with contextlib.suppress(Exception):
+            import gd_quality as gq
+
+            if gq.should_enable_quality_gate(args, task_dir / "brief.md"):
+                log_line(f"[{task_id}] [提示] --quality-gate 交回自检目前只支持 native 桌面应用后端，web 后端已忽略")
     result_path = task_dir / "result.md"
     meta_path = TASKS_DIR / f"{task_id}.json"
 
@@ -771,6 +1010,7 @@ def cmd_run(args) -> int:
         update(status="failed", elapsed_sec=round(time.time() - started, 1), exit_code=rc, error=str(exc), finished_ts=time.time())
         if "MAYBE_SENT" in str(exc):
             update(maybe_sent=True)
+            mark_maybe_sent(project_dir, task_id, kind, str(meta.get("conv_id") or f"app-{task_id}"), str(exc))
         log_line(f"[{task_id}] 失败：{exc}")
     except TimeoutError as exc:
         rc = 124
@@ -872,15 +1112,17 @@ def _check_native_section(target: str):
     except Exception as exc:
         print(f"  [X] 原生后端不可用：{exc}")
         return False
-    st = gem.snapshot()
+    cur_model = ""
+    with gem._temporarily_visible():
+        st = gem.snapshot()
+        try:
+            cur_model = gem.current_model()
+        except Exception:
+            cur_model = ""
     title = st.get("title") or "-"
     print(f"  [√] 原生后端就绪：UIA 已附着 Gemini 应用（页面标题：{title}）")
-    try:
-        cur_model = gem.current_model()
-        if cur_model:
-            print(f"      当前模型：{cur_model}（--model 可切换：自动 / Helium / Neon / Carbon）")
-    except Exception:
-        pass
+    if cur_model:
+        print(f"      当前模型：{cur_model}（--model 可切换：自动 / Helium / Neon / Carbon）")
     if st.get("stop"):
         print("      [注意] 应用当前正在生成回答")
     elif not st.get("blank"):
@@ -1179,7 +1421,8 @@ def cmd_read_model(args) -> int:
     gem = NativeGemini(log=lambda m: None)
     try:
         gem.connect(launch=True, timeout=45.0)
-        tier = gem.current_model()
+        with gem._temporarily_visible():
+            tier = gem.current_model()
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"model_readable": False, "model_tier": "", "message": f"读取当前模型失败：{exc}"}, ensure_ascii=False))
         return 1
@@ -1404,7 +1647,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("command", nargs="?", help=(
         "子命令：login / check / status / close / version / models / resolve-mount / setup-roots / "
         "connect-folder / read-model / dump / conv-health / conv-activity / pool-status / pool-free / "
-        "prepare-pool / dismiss-backup-prompt（省略则为派发任务）"
+        "prepare-pool / dismiss-backup-prompt / dismiss-maybe-sent（省略则为派发任务）"
     ))
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用：要检查/准备的父目录列表（省略则检查已连接目录）")
     p.add_argument("--dir", help="项目文件夹路径（派发/追问的目标目录）")
@@ -1419,6 +1662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--conv-title", help="派发/追问完成后把侧栏对话重命名为该标题（≤28 字；同时写入任务元数据）")
     p.add_argument("--title", help="配合 rename-conv 使用：新的侧栏对话标题（≤28 字）")
     p.add_argument("--steer-file", help="中途插话信号文件路径：运行期间写入非空文本即可停止当前生成并发送新指令（消费后删除该文件）")
+    p.add_argument("--quality-gate", action="store_true", help="启用交回自检：任务完成后机检 result.md（首行状态 / 五段式章节 / 验收文件 / 验证证据），不达标自动追问最多 2 轮，仍不达标降级为 状态: partial（也可用 GEMINI_APP_QUALITY_GATE=1 或任务书含「状态: ok|partial|blocked」自动启用）")
     p.add_argument("--line", help="记录到任务元数据的线名")
     p.add_argument("--app-tag", help="记录到任务元数据的 4 位短编号")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用（Windows 版忽略：无需预建复用槽位）")
@@ -1471,6 +1715,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dump(args)
     if cmd in ("dismiss-backup-prompt",):
         return cmd_dismiss_backup_prompt(args)
+    if cmd in ("dismiss-maybe-sent",):
+        return cmd_dismiss_maybe_sent(args)
     if cmd in ("conv-health",):
         return cmd_conv_health(args)
     if cmd in ("conv-activity",):

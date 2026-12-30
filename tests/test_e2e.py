@@ -363,6 +363,145 @@ def main() -> int:
                     else:
                         os.environ[k] = v
                 _sh.rmtree(tmp_home, ignore_errors=True)
+
+            # ---------- 12. 长任务自愈 / 质量门 / MAYBE_SENT 跨调用防重派 / 新退出码 ----------
+            print("\n[12] 长任务自愈、质量门、MAYBE_SENT 防重派与退出码细分")
+            import gd_heal
+            import gd_quality
+            from gd_web import ConvLost, NeedsAttention, TaskStalled, WebError
+
+            check(
+                "退出码细分：停滞 16 / 等确认 17 / 会话失联 19",
+                TaskStalled.exit_code == 16 and NeedsAttention.exit_code == 17 and ConvLost.exit_code == 19
+                and isinstance(TaskStalled("x"), WebError) and isinstance(NeedsAttention("x"), WebError) and isinstance(ConvLost("x"), WebError),
+            )
+            parsed_qg = gd.build_parser().parse_args(["--dir", "x", "--brief", "y", "--quality-gate"])
+            check("CLI 接受 --quality-gate 参数", parsed_qg.quality_gate is True)
+
+            # --- 质量门机检 ---
+            tmp_q = Path(_tf.mkdtemp(prefix="gd-qg-"))
+            try:
+                qproj = tmp_q / "proj"
+                qtask = qproj / ".gemini-task" / "TQ1"
+                qtask.mkdir(parents=True)
+                qbrief = qtask / "brief.md"
+                qresult = qtask / "result.md"
+                qbrief.write_text("写 out.txt\n\n## 怎么算过\n- `out.txt` 存在\n- 运行 pytest 通过\n", encoding="utf-8")
+                good = (
+                    "状态: ok\n\n## 结果\n写好了 out.txt\n\n## 改动\n新增 out.txt\n\n"
+                    "## 验证\n运行 pytest，12 个用例通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n"
+                )
+                qresult.write_text(good, encoding="utf-8")
+                ok0, issues0 = gd_quality.check_result_quality(qresult, qbrief, qproj)
+                check("质量门：缺验收文件时判不通过", (not ok0) and any("out.txt" in i for i in issues0), str(issues0))
+                (qproj / "out.txt").write_text("x", encoding="utf-8")
+                ok1, issues1 = gd_quality.check_result_quality(qresult, qbrief, qproj)
+                check("质量门：规范五段式+状态+验收文件齐备时通过", ok1 and not issues1, str(issues1))
+                qresult.write_text("只有一段普通回答\n\nDONE\n", encoding="utf-8")
+                ok2, issues2 = gd_quality.check_result_quality(qresult, qbrief, qproj)
+                check("质量门：缺首行状态与五段式章节时判不通过", (not ok2) and any("状态" in i for i in issues2) and any("五段式" in i for i in issues2), str(issues2))
+                gd_quality.strip_trailing_done(qresult)
+                check("质量门：strip_trailing_done 去掉末行 DONE", not qresult.read_text(encoding="utf-8").rstrip().endswith("DONE"))
+                gd_quality.downgrade_result_to_partial(qresult, issues2)
+                txt = qresult.read_text(encoding="utf-8")
+                check("质量门：追问到上限降级为 状态: partial 并保留 DONE", txt.startswith("状态: partial") and "[自动自检降级]" in txt and txt.rstrip().endswith("DONE"), txt[:80])
+                p1 = gd_quality.build_quality_followup_prompt(qproj, str(qproj), "TQ1", ["缺少章节"], 1)
+                check("质量门：任务模式追问词指向 result.md 且要求 DONE", ".gemini-task/TQ1/result.md" in p1 and "DONE" in p1 and "第 1/2 轮" in p1)
+                p2 = gd_quality.build_quality_followup_chat_prompt(qproj, "TQ1", ["缺少章节"], 2)
+                check("质量门：对话模式追问词要求五段式与状态行", "状态: ok|partial|blocked" in p2 and "要我接手" in p2 and "第 2/2 轮" in p2)
+                # 启用规则：flag / env / 任务书约定
+                plain_brief = tmp_q / "plain.md"
+                plain_brief.write_text("普通任务书\n", encoding="utf-8")
+                marker_brief = tmp_q / "marker.md"
+                marker_brief.write_text("写完后首行写 状态: ok|partial|blocked\n", encoding="utf-8")
+                import argparse as _ap
+
+                no_qg = _ap.Namespace(quality_gate=False)
+                yes_qg = _ap.Namespace(quality_gate=True)
+                old_qenv = os.environ.pop("GEMINI_APP_QUALITY_GATE", None)
+                old_qenv2 = os.environ.pop("GEMINIDOCK_QUALITY_GATE", None)
+                try:
+                    check("质量门：默认关闭，任务书含 状态约定 时自动启用",
+                          (not gd_quality.should_enable_quality_gate(no_qg, plain_brief)) and gd_quality.should_enable_quality_gate(no_qg, marker_brief))
+                    check("质量门：--quality-gate 强制启用", gd_quality.should_enable_quality_gate(yes_qg, plain_brief))
+                    os.environ["GEMINI_APP_QUALITY_GATE"] = "1"
+                    check("质量门：环境变量 GEMINI_APP_QUALITY_GATE=1 启用", gd_quality.should_enable_quality_gate(no_qg, plain_brief))
+                    os.environ["GEMINI_APP_QUALITY_GATE"] = "0"
+                    check("质量门：环境变量 =0 强制关闭（覆盖任务书约定）", not gd_quality.should_enable_quality_gate(no_qg, marker_brief))
+                finally:
+                    os.environ.pop("GEMINI_APP_QUALITY_GATE", None)
+                    if old_qenv is not None:
+                        os.environ["GEMINI_APP_QUALITY_GATE"] = old_qenv
+                    if old_qenv2 is not None:
+                        os.environ["GEMINIDOCK_QUALITY_GATE"] = old_qenv2
+            finally:
+                shutil.rmtree(tmp_q, ignore_errors=True)
+
+            # --- 长任务自愈：指标/慢判定/阈值/开关 ---
+            tmp_h = Path(_tf.mkdtemp(prefix="gd-heal-"))
+            old_st = os.environ.get("GEMINIDOCK_STATE_DIR")
+            old_hvars = {k: os.environ.get(k) for k in ("GEMINI_APP_RUN_DISABLE_AUTO_RESTART", "GEMINI_APP_SLOW_PROBE_MEDIAN_SEC")}
+            try:
+                os.environ["GEMINIDOCK_STATE_DIR"] = str(tmp_h / "state")
+                for i, d in enumerate((22.0, 18.0, 25.0, 19.0, 21.0)):
+                    gd_heal.record_metric("probe", d, ok=True)
+                slow, reason, details = gd_heal.evaluate_app_slow(since_ts=0.0)
+                check("自愈：最近 5 次 probe 中位数 > 15s 判慢", slow and details.get("reason_type") == "probe_slow", f"{slow} {reason}")
+                os.environ["GEMINI_APP_SLOW_PROBE_MEDIAN_SEC"] = "100"
+                slow2, _r2, _d2 = gd_heal.evaluate_app_slow(since_ts=0.0)
+                check("自愈：慢阈值可用环境变量覆盖", not slow2)
+                os.environ.pop("GEMINI_APP_SLOW_PROBE_MEDIAN_SEC", None)
+                (tmp_h / "state" / "native_metrics.jsonl").unlink()
+                gd_heal.record_metric("dispatch", 30.0, ok=False, timeout=True)
+                gd_heal.record_metric("dispatch", 28.0, ok=False, timeout=True)
+                slow3, reason3, details3 = gd_heal.evaluate_app_slow(since_ts=0.0)
+                check("自愈：连续 2 次 dispatch 超时判卡", slow3 and details3.get("reason_type") == "dispatch_timeout_streak", reason3)
+                gd_heal.record_metric("probe", 1.0, ok=True)
+                metrics = gd_heal.load_metrics(since_ts=0.0)
+                check("自愈：指标滚动文件可读且含 probe/dispatch", len(metrics) == 3 and {m.get("op") for m in metrics} == {"probe", "dispatch"}, str(len(metrics)))
+                os.environ["GEMINI_APP_RUN_DISABLE_AUTO_RESTART"] = "1"
+                r_dis = gd_heal.maybe_auto_restart(trigger="test")
+                check("自愈：GEMINI_APP_RUN_DISABLE_AUTO_RESTART=1 关闭自动重启", r_dis.get("restarted") is False and r_dis.get("skipped") == "disabled", str(r_dis))
+                with gd_heal.keep_awake():
+                    pass
+                check("自愈：keep_awake 上下文可进入退出", True)
+            finally:
+                if old_st is None:
+                    os.environ.pop("GEMINIDOCK_STATE_DIR", None)
+                else:
+                    os.environ["GEMINIDOCK_STATE_DIR"] = old_st
+                for k, v in old_hvars.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                shutil.rmtree(tmp_h, ignore_errors=True)
+
+            # --- MAYBE_SENT 跨调用防重派 ---
+            tmp_ms = Path(_tf.mkdtemp(prefix="gd-ms-"))
+            try:
+                ms_dir = tmp_ms / "proj"
+                ms_dir.mkdir()
+                ms_brief = ms_dir / "brief.md"
+                ms_brief.write_text("说 OK\n", encoding="utf-8")
+                ms_env = os.environ.copy()
+                ms_env.update({"GEMINIDOCK_STATE_DIR": str(tmp_ms / "state"), "GEMINIDOCK_BACKEND": "web", "PYTHONIOENCODING": "utf-8"})
+                mark_py = (
+                    "import sys; sys.path.insert(0, r'%s'); import geminidock as g; from pathlib import Path; "
+                    "g.ensure_state_dirs(); g.mark_maybe_sent(Path(r'%s'), 'T-MAYBE1', 'dispatch', 'app-T-MAYBE1', '已点击发送按钮但未确认...MAYBE_SENT'); "
+                    "print(g.load_maybe_sent(Path(r'%s')).get('task_id'))" % (str(ROOT), str(ms_dir), str(ms_dir))
+                )
+                mk = subprocess.run([sys.executable, "-c", mark_py], env=ms_env, capture_output=True, text=True, encoding="utf-8", timeout=30)
+                check("MAYBE_SENT：标记写入并可按目录读回", mk.returncode == 0 and mk.stdout.strip() == "T-MAYBE1", mk.stdout + mk.stderr[:200])
+                r_blk = run_cli(ms_env, ["run", "--dir", str(ms_dir), "--brief", str(ms_brief)], timeout=30)
+                check("MAYBE_SENT：同目录再次派发被拦截（退出码 14）", r_blk.returncode == 14 and "MAYBE_SENT" in (r_blk.stderr or "") and "dismiss-maybe-sent" in (r_blk.stderr or ""), f"rc={r_blk.returncode} {r_blk.stderr[:120]}")
+                check("MAYBE_SENT：被拦截时不会创建新任务目录", not (ms_dir / ".gemini-task").exists())
+                r_ds = run_cli(ms_env, ["dismiss-maybe-sent", "--dir", str(ms_dir), "--json"], timeout=30)
+                check("MAYBE_SENT：dismiss-maybe-sent 清除拦截", r_ds.returncode == 0 and json.loads(r_ds.stdout.strip()).get("cleared") == 1, r_ds.stdout[:120])
+                r_ds2 = run_cli(ms_env, ["dismiss-maybe-sent", "--json"], timeout=30)
+                check("MAYBE_SENT：无标记时 dismiss 返回 cleared=0", r_ds2.returncode == 0 and json.loads(r_ds2.stdout.strip()).get("cleared") == 0, r_ds2.stdout[:80])
+            finally:
+                shutil.rmtree(tmp_ms, ignore_errors=True)
         except Exception as exc:
             check("原生后端模块可导入", False, f"{type(exc).__name__}: {exc}")
 
