@@ -72,7 +72,7 @@ def _spawn_kwargs() -> dict:
     return kw
 
 
-SERVER_INFO = {"name": "geminidock-win", "version": "0.10.0"}
+SERVER_INFO = {"name": "geminidock-win", "version": "0.10.1"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [

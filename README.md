@@ -139,6 +139,15 @@ python geminidock.py models         # 先看可选：自动 / Helium / Neon / Ca
 - **Neon 较慢**：实测同一环境下默认模型 10–50 秒出结果，Neon 首次回答约 5–6 分钟（深度思考）；用默认 15 分钟超时即可，临时调小 `--timeout`（如 2 分钟）可能被截断。
 - 未传 `--model` 时可设环境变量 `GEMINIDOCK_MODEL` 作为默认值。
 
+### 冷启动优化（v0.10.1）
+
+- **剥离代理环境变量再启动**：`connect(launch=True)` / 自愈重启拉起 `Gemini.exe` 时不再继承当前进程的 `HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY`（含小写）。在 agent / MCP（如 WorkBuddy）环境里跑冷启动时，继承的本地代理会让 Gemini 应用访问 Google / 刷新 token 失败、窗口长时间空白（UIA 读不到输入框）；剥离后应用按系统代理正常加载（实测冷启动由 36s/失败 降到 9.4s 就绪）。
+- **过滤启动画面**：冷启动最初会出现一个同 class/标题 `Gemini` 的启动小窗（约 540×184），旧 `find_main_window` 会误附着到它然后干等输入框直到超时。现在按窗口正常尺寸（`GetWindowPlacement` 正常位置 ≥ 420×260）过滤掉 splash，并优先取面积最大的主窗口。
+- **窗口/进程查找全面提速**：`find_main_window` 不再每次调用 `tasklist`（约 320ms），改为枚举窗口 + `QueryFullProcessImageNameW` 校验进程；`_app_pids` 改用 Toolhelp 进程快照。实测 `find_main_window` 0.79ms（原 320ms）、`_app_pids` 13ms（原 289ms），冷启动轮询与日常调用都受益。
+- **冷启动静默加载**：发现主窗口后立即压回最小化并归还被抢前台；先让最小化窗口静默加载（宽限期 6s）再贴底显示促 UIA 刷新（实测刚拉起 1s 内就贴底显示会导致页面长时间空白）；就绪后再等 1.2s 稳定，若 Electron 又自行显示窗口就再次压回最小化并还前台。冷启动就绪等待上限提高到 60s（网络慢时更稳）。
+- **跳过重复新建对话**：冷启动后应用已在新对话零态时 `new_chat()` 直接返回，不再点「发起新对话」（省 ~1s，也避免该操作抢前台）。
+- **自愈重启复用同一套逻辑**：`restart_gemini_app` 使用干净环境 + 快速窗口查找 + splash 过滤 + 最小化静默加载宽限期；实测重启总耗时 9.7s（原 26–27s），探活 2.2s，重启后窗口保持最小化、前台不变。
+
 ### 任务模式追问与 connect-folder 自动连接（v0.10.0）
 
 - **任务模式追问原地续聊**：`--conv-id app-<task_id>` 追问任务模式任务时，优先在**同一对话**里继续：先按任务指纹确认当前/按标题切回的对话就是上一轮任务对话，确认仍在任务模式，必要时重新附加已连接文件夹，然后发送新一轮任务书（提示词写明「沿用本对话上下文」并指向上一轮 `result.md`）。任一条件不满足（切走了/会话被删/文件夹附不上）自动回退为「新开任务对话 + 上一轮 `result.md` 作为上下文」，不会失败；元数据记录 `followup_inplace: true/false`。
@@ -313,7 +322,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 python tests/test_e2e.py
 ```
 
-用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 89 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式（含原地续聊/新开对话两种）提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检与降级 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
+用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 91 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式（含原地续聊/新开对话两种）提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检与降级 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
 
 ## 11. 文件清单
 

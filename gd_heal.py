@@ -467,12 +467,14 @@ def restart_gemini_app(log=None, probe_timeout: float = 60.0) -> dict:
     exe = gn.app_exe()
     if not exe:
         return {"restarted": False, "detail": "未找到 Gemini.exe（未安装？）", "elapsed_sec": round(time.monotonic() - t0, 2), "probe_sec": 0.0}
+    t_launch = time.monotonic()
     try:
         kwargs: dict = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "close_fds": True,
+            "env": gn.launch_env(),  # 剥掉 agent/MCP 继承的 HTTP(S)_PROXY，否则冷启动可能空白加载不出来
         }
         if os.name == "nt":
             # 与 gd_native.connect 正常启动方式保持一致（不额外注入 STARTUPINFO，避免影响 Electron 子进程）
@@ -487,13 +489,21 @@ def restart_gemini_app(log=None, probe_timeout: float = 60.0) -> dict:
         hwnd = gn.find_main_window() or 0
         if hwnd:
             break
-        time.sleep(0.5)
+        time.sleep(0.25)
     if not hwnd:
         return {"restarted": False, "detail": f"重启后等待主窗口超时（{probe_timeout:.0f}s）", "elapsed_sec": round(time.monotonic() - t0, 2), "probe_sec": 0.0}
 
-    # 新窗口先贴底显示（不激活），让 Chromium 完成首帧渲染、UIA 树才建得起来；探活后再压回最小化
-    _show_bottom(hwnd)
-    time.sleep(0.6)
+    # 新启动的窗口先压回最小化静默加载（不弹在用户面前、不抢前台）；过宽限期后再由 connect 贴底显示促渲染
+    gn.minimize_window(hwnd)
+    with contextlib.suppress(Exception):
+        if prev_fg and prev_fg != hwnd and int(gn._user32.GetForegroundWindow() or 0) == int(hwnd):
+            from gd_native import restore_foreground
+
+            restore_foreground(prev_fg)
+    grace = float(getattr(gn, "LAUNCH_GRACE_SEC", 6.0))
+    remain = grace - (time.monotonic() - t_launch)
+    if remain > 0:
+        time.sleep(remain)
 
     probe_t0 = time.monotonic()
     ready = False

@@ -294,6 +294,20 @@ def main() -> int:
             check("原地续聊追问：沿用对话上下文（不忽略历史）", "沿用本对话上下文" in fp_in and "忽略本对话此前所有历史消息" not in fp_in and "sub/.gemini-task/T1/result.md" in fp_in, fp_in)
             check("新开对话追问保持独立新任务措辞", "独立新任务" in fp and "沿用本对话上下文" not in fp, fp)
             check("native 提供原地续聊与自动连接文件夹入口", hasattr(gn.NativeGemini, "resume_task_conversation") and hasattr(gn.NativeGemini, "connect_folder_ui"))
+            _old_proxy = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy")}
+            try:
+                os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
+                os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9"
+                os.environ["http_proxy"] = "http://127.0.0.1:9"
+                _le = gn.launch_env()
+                check("冷启动环境剥离 HTTP(S)_PROXY", "HTTP_PROXY" not in _le and "HTTPS_PROXY" not in _le and "http_proxy" not in _le and "PATH" in _le)
+            finally:
+                for _k, _v in _old_proxy.items():
+                    if _v is None:
+                        os.environ.pop(_k, None)
+                    else:
+                        os.environ[_k] = _v
+            check("冷启动宽限期/主窗口尺寸常量有效", gn.LAUNCH_GRACE_SEC >= 3.0 and gn._MAIN_MIN_H >= 200)
             check("模型别名归一化 auto/自动", gn.normalize_model("auto") == "自动" and gn.normalize_model("自动") == "自动" and gn.normalize_model("默认") == "自动")
             check("模型别名归一化 neon/深入", gn.normalize_model("neon") == "Neon" and gn.normalize_model("深入") == "Neon")
             check("模型别名归一化 carbon/代码", gn.normalize_model("carbon") == "Carbon" and gn.normalize_model("代码") == "Carbon")

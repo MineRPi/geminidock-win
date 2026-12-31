@@ -32,8 +32,10 @@ from gd_web import ConvLost, ConvNotFound, NeedsAttention, NotLoggedIn, PageNotR
 
 if os.name == "nt":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 else:  # 仅 Windows 可用
     _user32 = None
+    _k32 = None
 
 ULONG_PTR = ctypes.c_size_t
 
@@ -339,14 +341,102 @@ def app_exe() -> Path | None:
     return None
 
 
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def launch_env() -> dict[str, str]:
+    """启动 Gemini.exe 用的环境变量：剥掉从 agent/MCP/终端继承的 HTTP(S)_PROXY 等代理变量。
+
+    实测（2026-12-31）：在带 HTTP_PROXY/HTTPS_PROXY（如 WorkBuddy 的本地代理）的进程里启动 Gemini.exe，
+    应用会继承这些变量导致访问 Google / 刷新 token 失败，冷启动窗口长时间空白（UIA 读不到输入框）；
+    剥掉后应用按系统代理（v2rayN 等）正常加载（实测冷启动 5.4s 就绪 vs 之前 36s 或一直空白）。
+    """
+    env = os.environ.copy()
+    for k in list(env):
+        if k.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            env.pop(k, None)
+    return env
+
+
 def app_version() -> str:
     exe = app_exe()
     return exe.parent.name[len("app-"):] if exe else ""
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+if _k32 is not None:
+    with contextlib.suppress(Exception):
+        _k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        _k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        _k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        _k32.Process32FirstW.restype = wt.BOOL
+        _k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        _k32.Process32NextW.restype = wt.BOOL
+        _k32.CloseHandle.argtypes = [wt.HANDLE]
+        _k32.CloseHandle.restype = wt.BOOL
+        _k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        _k32.OpenProcess.restype = wt.HANDLE
+        _k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        _k32.QueryFullProcessImageNameW.restype = wt.BOOL
+        _k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        _k32.TerminateProcess.restype = wt.BOOL
+
+
+def _process_image_name(pid: int) -> str:
+    """PID 对应的可执行文件名（小写，如 gemini.exe）；取不到返回空串。"""
+    if os.name != "nt" or _k32 is None or not pid:
+        return ""
+    h = _k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wt.DWORD(len(buf))
+        if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            _k32.CloseHandle(h)
+    return ""
+
+
 def _app_pids() -> set[int]:
-    """列出 Gemini.exe 进程 PID（不依赖第三方库）。"""
+    """列出 Gemini.exe 进程 PID。优先 Toolhelp 快照（毫秒级、不依赖本地化）；失败回退 tasklist。"""
     pids: set[int] = set()
+    if os.name == "nt" and _k32 is not None:
+        try:
+            snap = _k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+            if snap and snap != ctypes.c_void_p(-1).value:
+                try:
+                    entry = _PROCESSENTRY32W()
+                    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
+                    while ok:
+                        if (entry.szExeFile or "").lower() == "gemini.exe":
+                            pids.add(int(entry.th32ProcessID))
+                        ok = _k32.Process32NextW(snap, ctypes.byref(entry))
+                finally:
+                    with contextlib.suppress(Exception):
+                        _k32.CloseHandle(snap)
+                return pids
+        except Exception:
+            pass
     try:
         out = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq Gemini.exe", "/FO", "CSV", "/NH"],
@@ -368,33 +458,96 @@ def _app_pids() -> set[int]:
 
 _WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
 
+# 主窗口最小正常尺寸：冷启动时 Electron 会先显示一个小尺寸启动画面（同 class/标题 "Gemini"，约 540x184），
+# 必须按尺寸把它过滤掉，否则会附着到启动画面并在它关闭后干等输入框直到超时。
+_MAIN_MIN_W = 420
+_MAIN_MIN_H = 260
+# 冷启动后先静默最小化加载这么久，再贴底显示促 UIA 刷新（太早显示反而会让页面长时间空白）
+LAUNCH_GRACE_SEC = 6.0
+
+
+def _window_normal_size(hwnd: int) -> tuple[int, int]:
+    """窗口正常状态下的宽高（最小化窗口 GetWindowRect 只有 300 多像素，必须用 WindowPlacement 的正常位置）。"""
+    try:
+        wp = _WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+        if _user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            r = wp.rcNormalPosition
+            w, h = int(r.right - r.left), int(r.bottom - r.top)
+            if w > 0 and h > 0:
+                return w, h
+    except Exception:
+        pass
+    r = wt.RECT()
+    try:
+        if _user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return int(r.right - r.left), int(r.bottom - r.top)
+    except Exception:
+        pass
+    return 0, 0
+
+
+def minimize_window(hwnd: int) -> None:
+    """把窗口压回最小化（SetWindowPlacement，不激活、不切换动画）。"""
+    if not hwnd or _user32 is None:
+        return
+    try:
+        wp = _WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+        if _user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            wp.showCmd = 2  # SW_SHOWMINIMIZED
+            _user32.SetWindowPlacement(hwnd, ctypes.byref(wp))
+    except Exception:
+        pass
+
 
 def find_main_window() -> int | None:
-    """找到 Gemini 应用主窗口 HWND（Chrome_WidgetWin_1，标题 Gemini，属于 Gemini.exe 进程）。"""
+    """找到 Gemini 应用主窗口 HWND（Chrome_WidgetWin_1、标题 Gemini、属于 Gemini.exe、非启动画面）。
+
+    不调用 tasklist（每次约 150-320ms），冷启动轮询时开销可忽略。
+    """
     if _user32 is None:
         return None
-    pids = _app_pids()
-    if not pids:
-        return None
-    found: list[int] = []
+    cands: list[tuple[int, int]] = []
+    fallback_pids: set[int] | None = None
 
     def _cb(hwnd, _lp):
+        nonlocal fallback_pids
         try:
+            if not _user32.IsWindowVisible(hwnd):
+                return True
+            cls = ctypes.create_unicode_buffer(64)
+            _user32.GetClassNameW(hwnd, cls, 64)
+            if cls.value != "Chrome_WidgetWin_1":
+                return True
+            title = ctypes.create_unicode_buffer(128)
+            _user32.GetWindowTextW(hwnd, title, 128)
+            if title.value != "Gemini":
+                return True
             pid = wt.DWORD()
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in pids:
-                cls = ctypes.create_unicode_buffer(64)
-                _user32.GetClassNameW(hwnd, cls, 64)
-                title = ctypes.create_unicode_buffer(128)
-                _user32.GetWindowTextW(hwnd, title, 128)
-                if cls.value == "Chrome_WidgetWin_1" and title.value == "Gemini":
-                    found.append(hwnd)
+            img = _process_image_name(int(pid.value))
+            if img:
+                if img != "gemini.exe":
+                    return True
+            else:
+                if fallback_pids is None:
+                    fallback_pids = _app_pids()
+                if int(pid.value) not in fallback_pids:
+                    return True
+            w, h = _window_normal_size(hwnd)
+            if w < _MAIN_MIN_W or h < _MAIN_MIN_H:
+                return True  # 启动画面（splash）不算主窗口
+            cands.append((w * h, int(hwnd)))
         except Exception:
             pass
         return True
 
     _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
-    return found[0] if found else None
+    if not cands:
+        return None
+    cands.sort(reverse=True)
+    return cands[0][1]
 
 
 def native_installed() -> bool:
@@ -686,6 +839,8 @@ class NativeGemini:
         self.uia, self.UIA = _load_uia(log=self.log)
         hwnd = find_main_window()
         launched = False
+        launch_fg = 0
+        launch_t0 = time.monotonic()
         if not hwnd:
             if not launch:
                 raise PageNotReady("Gemini 桌面应用未运行")
@@ -693,19 +848,26 @@ class NativeGemini:
             if not exe:
                 raise PageNotReady("未安装 Gemini Windows 桌面应用（未找到 %LOCALAPPDATA%\\Google\\Gemini\\app-*\\Gemini.exe）")
             self.log(f"启动 Gemini 应用：{exe}")
-            kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+            launch_fg = current_foreground()
+            kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True, "env": launch_env()}
             if os.name == "nt":
                 kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             subprocess.Popen([str(exe)], **kwargs)
             launched = True
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + max(15.0, timeout)
             while time.monotonic() < deadline:
                 hwnd = find_main_window()
                 if hwnd:
                     break
-                time.sleep(0.5)
+                time.sleep(0.25)
             if not hwnd:
                 raise PageNotReady(f"等待 Gemini 应用窗口超时（{timeout:.0f}s）")
+            self.log(f"已检测到 Gemini 主窗口（冷启动 {time.monotonic() - launch_t0:.1f}s），切后台加载…")
+            # 冷启动的窗口不要停在用户面前：立刻压回最小化，并把被抢的前台还给用户原窗口
+            minimize_window(hwnd)
+            with contextlib.suppress(Exception):
+                if current_foreground() == int(hwnd) and launch_fg:
+                    restore_foreground(launch_fg)
         self.hwnd = int(hwnd)
         try:
             self.win = self.uia.ElementFromHandle(hwnd)
@@ -714,9 +876,12 @@ class NativeGemini:
             raise PageNotReady(f"无法附着 Gemini 应用窗口：{exc}") from exc
 
         # 等待 Chromium 把网页无障碍树暴露给 UIA（首次附着/刚重启后可能要数秒到二十秒）。
-        # 刚重启或刚启动的应用若处于最小化状态，Chromium 可能还没渲染出页面（UIA 树只有空壳「Gemini / 主菜单」）：
+        # 最小化状态下 Chromium 可能还没渲染出页面（UIA 树只有空壳「Gemini / 主菜单」）：
         # 此时临时贴底显示（不激活、不抢前台）促使它完成渲染，找到输入框后再还原最小化。
-        deadline = time.monotonic() + (30.0 if launched else max(8.0, min(timeout, 20.0)))
+        # 冷启动经验：刚拉起就立刻贴底显示反而容易让页面长时间空白（实测 1s 内 nudge 会失败），
+        # 先让应用最小化静默加载，过了宽限期（默认 6s）再贴底显示促刷新。
+        deadline = time.monotonic() + (max(60.0, min(timeout, 120.0)) if launched else max(8.0, min(timeout, 30.0)))
+        nudge_not_before = (launch_t0 + LAUNCH_GRACE_SEC) if launched else 0.0
         orig_wp = None
         nudged = False
         ready = False
@@ -728,7 +893,18 @@ class NativeGemini:
                 self._doc()
             except Exception:
                 pass
-            if (not nudged) and self._is_iconic():
+            # 冷启动时主窗口句柄若被替换/重建则重新附着
+            if launched and not _user32.IsWindow(self.hwnd):
+                nh = find_main_window()
+                if nh and int(nh) != self.hwnd:
+                    self.hwnd = int(nh)
+                    with contextlib.suppress(Exception):
+                        self.win = self.uia.ElementFromHandle(self.hwnd)
+                        self.pid = int(self.win.CurrentProcessId)
+            if launched and launch_fg and current_foreground() == self.hwnd:
+                with contextlib.suppress(Exception):
+                    restore_foreground(launch_fg)
+            if (not nudged) and self._is_iconic() and time.monotonic() >= nudge_not_before:
                 orig_wp = self._get_placement()
                 try:
                     self._show_bottom()
@@ -737,7 +913,7 @@ class NativeGemini:
                 nudged = True
                 time.sleep(1.0)
                 continue
-            time.sleep(0.5)
+            time.sleep(0.4)
         if nudged:
             try:
                 if orig_wp is not None:
@@ -746,10 +922,44 @@ class NativeGemini:
                     _user32.ShowWindow(self.hwnd, SW_MINIMIZE)
             except Exception:
                 pass
+            with contextlib.suppress(Exception):
+                if launch_fg and current_foreground() == self.hwnd:
+                    restore_foreground(launch_fg)
+        elif launched:
+            minimize_window(self.hwnd)
+            with contextlib.suppress(Exception):
+                if launch_fg and current_foreground() == self.hwnd:
+                    restore_foreground(launch_fg)
         if ready:
+            if launched:
+                # Electron 在页面加载完成后可能又把自己的窗口显示出来：等 1.2s 稳定，若仍可见就再压回最小化并还前台
+                settle_end = time.monotonic() + 3.0
+                iconic_since = 0.0
+                while time.monotonic() < settle_end:
+                    if not _user32.IsWindow(self.hwnd):
+                        nh = find_main_window()
+                        if nh:
+                            self.hwnd = int(nh)
+                            with contextlib.suppress(Exception):
+                                self.win = self.uia.ElementFromHandle(self.hwnd)
+                                self.pid = int(self.win.CurrentProcessId)
+                    if self._is_iconic():
+                        iconic_since = iconic_since or time.monotonic()
+                        if time.monotonic() - iconic_since >= 1.2:
+                            break
+                    else:
+                        iconic_since = 0.0
+                        minimize_window(self.hwnd)
+                    if launch_fg and current_foreground() == self.hwnd:
+                        with contextlib.suppress(Exception):
+                            restore_foreground(launch_fg)
+                    time.sleep(0.3)
+                minimize_window(self.hwnd)
+                with contextlib.suppress(Exception):
+                    if launch_fg and current_foreground() == self.hwnd:
+                        restore_foreground(launch_fg)
+                self.log(f"Gemini 应用界面就绪（冷启动总耗时 {time.monotonic() - launch_t0:.1f}s）")
             return self
-        if launched:
-            pass
         doc = self._doc_text()[1]
         if "登录" in doc or "Sign in" in doc:
             raise NotLoggedIn("Gemini 桌面应用未登录，请先打开应用登录 Google 账号")
@@ -909,6 +1119,10 @@ class NativeGemini:
                     "Gemini 应用输入框里有未发送草稿，为保护草稿已中止（请先处理草稿再派发）"
                     + (f"；草稿已备份到 {backup}" if backup else "")
                 )
+            # 冷启动后应用通常已停在新对话零态：免去再点一次「发起新对话」（省时，也避免该操作抢前台）
+            st0 = self.snapshot()
+            if (not st0["stop"]) and st0["blank"] and st0["title"].strip() in ("Google Gemini", "Google Gemini - Google Gemini"):
+                return
             el = self._find_new_chat_element()
             wait_el = time.monotonic() + 8.0
             while el is None and time.monotonic() < wait_el:

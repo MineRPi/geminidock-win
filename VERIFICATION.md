@@ -1,7 +1,7 @@
 # 覆盖验证报告：Windows 版 vs 原版 GeminiDock v1.4.0
 
-- 验证日期：2026-12-30（v0.10.0 更新；v0.9.0 为 `3c2c1da`，v0.8.0 为 `e95f54b`）
-- 被检对象：`geminidock-win` v0.10.0（已提交见 git 记录）
+- 验证日期：2026-12-31（v0.10.1 冷启动优化）
+- 被检对象：`geminidock-win` v0.10.1（已提交见 git 记录）
 - 对照基准：`hejingzhouai/geminidock` `main`（README / docs/reference / CHANGELOG / skills / MAIN-USE / AGENTS-snippet / CLI 与 MCP 源码）
 
 ## 一、总体结论
@@ -77,7 +77,17 @@
 
 ---
 
-## 三、实测证据（2026-12-29 / 2026-12-30）
+## 三、实测证据（2026-12-29 / 2026-12-30 / 2026-12-31）
+
+### v0.10.1 冷启动优化（2026-12-31 晚）
+
+- **根因实测**：在本 agent 环境（`HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:62862`）里直接启动 `Gemini.exe`，应用继承代理变量 → 日志 `Failed to request access token: 2` / `curl_api.cc Remapped curl code 6`，冷启动窗口长时间全黑（UIA 读不到输入框）；剥离代理变量后 5.4s 就绪。`connect(launch=True)` 与自愈重启现在都传 `launch_env()`（去掉代理变量，保留其余环境）。
+- **启动画面（splash）**：冷启动 +3.0s 先出现同 class/标题 `Gemini` 的 540×184 小窗，旧 `find_main_window` 会命中它；改为按 `rcNormalPosition` 尺寸过滤（≥420×260）并选面积最大者，实测冷启动 0.8s 即定位真正主窗口。
+- **性能**：`find_main_window` 320ms → 0.79ms/次（枚举窗口 + `QueryFullProcessImageNameW`，不再 spawn tasklist）；`_app_pids` 289ms → 13ms（Toolhelp 快照）。
+- **冷启动时序**：立即最小化（0.8s 检测到窗口即压回，不动前台）→ 最小化静默加载至 6s 宽限期 → 贴底显示促 UIA 刷新 → 就绪后观察 1.2s 防 Electron 再次自显，必要时再压回并还前台。真机：`check --backend native` 冷启动 rc=0、总耗时 11.1s（connect 9.4s 就绪），结束后窗口仍最小化、前台不是 Gemini；`connect(launch=True)` 复测 9.1s 就绪。
+- **自愈重启**：`restart_gemini_app` 复用上述逻辑（干净环境 + 快速查找 + splash 过滤 + 6s 宽限期），真机重启总耗时 9.7s、探活 2.2s，重启后窗口保持最小化、前台不变。
+- **注意**：期间遇 Google 网络/代理波动，个别冷启动加载超过 60s 会按超时失败（退出 11），属网络环境问题；已把冷启动就绪等待上限从 30s 提高到 60s。
+- **离线回归**：`tests/test_e2e.py` 91 项断言全部通过（新增 `launch_env` 剥离代理、冷启动常量 2 项）。
 
 ### v0.10.0 任务模式原地追问 / connect-folder 自动连接（2026-12-30 傍晚）
 
