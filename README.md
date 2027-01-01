@@ -134,10 +134,22 @@ python geminidock.py models         # 先看可选：自动 / Helium / Neon / Ca
 - 对应界面上的「打开模式选择器，当前模式为“自动”」按钮：用 UIA `ExpandCollapsePattern.Expand()` 在后台展开菜单 → `SelectionItem.Select()` 选中目标 → 校验按钮文案变成 `当前模式为“X”` 并收起菜单。**不抢前台、不动鼠标、不依赖窗口在前台**（最小化也可）。
 - 极少数 Expand 没弹出菜单的情况下才回退「窗口前置 + 真实点击」。
 - 只切「模型」这 4 个单选项；对话模式菜单里额外的「思考等级」子菜单未支持。
-- 切换发生在每次派发/追问发送之前；实际切到的模型写进任务元数据 `model_label`（`status --json` 可见）。请求的名字不在菜单里时报错退出 11，并列出可选值。
+- 切换发生在每次派发/追问发送之前；实际切到的模型写进任务元数据 `model_label` / `model_tier`（`status --json` 可见）。请求的名字不在菜单里或切换校验失败时按发送失败退出 14，**不会按旧模型误发**，并列出可选值。
 - 若桌面处于**锁屏**状态，界面可能不刷新导致切换校验失败（会明确报错提示解锁后重试）。
 - **Neon 较慢**：实测同一环境下默认模型 10–50 秒出结果，Neon 首次回答约 5–6 分钟（深度思考）；用默认 15 分钟超时即可，临时调小 `--timeout`（如 2 分钟）可能被截断。
 - 未传 `--model` 时可设环境变量 `GEMINIDOCK_MODEL` 作为默认值。
+
+### 上游 v1.5.0 同步加固（v0.11.0）
+
+对齐原版 GeminiDock v1.5.0（9 个社区修复 PR）中适用于 Windows 的跨平台逻辑：
+
+- **任务 ID 全局唯一**：`.gemini-task/<task_id>` 由 `YYYYMMDD-HHMMSS` 升级为 `YYYYMMDD-HHMMSS-<UUID>`，并行跨项目同秒派发不再碰撞。
+- **MCP 边界与安全加固**：JSON-RPC 请求/`id`/`params`/`arguments` 严格校验（非对象请求 -32600、参数错误 -32602）；`timeout/timeout_min` 必须是大于 0 的有限数字，`wait_seconds` 必须是非负有限数字，布尔参数严格解析；`dir`/`conv_id`/`model` 拦截以 `-` 开头的选项注入；`status(task_id=...)` 校验 `tasks/` 目录边界防路径遍历/符号链接逃逸，重复 `task_id`/PID 时拒绝盲猜并列出冲突记录；后台任务清理 brief/日志临时文件，CLI 启动失败返回错误而非抛异常；`status` 轮询加 30s 超时。
+- **交回自检正则修正**：只读取「验证」章节正文判断是否有数字/命令证据，不再把其它章节里的数字误当验证证据；同时支持列表式 `- 验证: ...` 写法。
+- **锁与原子写**：任务元数据、自愈指标/健康状态统一用同目录唯一临时文件 + `os.replace` 原子落盘（失败清理残留）；`dispatch.lock` 写入唯一 token，释放时只删除自己持有的锁，避免误删其它任务重新获取的新锁。
+- **参数与模型切换**：`--timeout` / `--poll` 拒绝 `NaN` / `Inf`；模型切换失败（含质量门追问切模型）统一退出 14 且不发送；元数据补充 `model_tier` / `model_readable`。
+- **`pool-free` 字段对齐**：JSON / 文本补充 `reserved_count=0` / `unusable_count=0`（Windows 单窗口模型无常驻保留槽位）。
+- **未移植（macOS / 外部扩展专属）**：`ax_helper.swift` / AX API / 锁屏唤醒与 IME 诊断、`install.sh` / `uninstall.sh` / `setup-*.sh`（swiftc SDK 回退与 macOS 目录保护）、Colab MCP Bridge、`desktop-commander` 网关；以及依赖多槽会话复用池的 `pool-status/pool-free` 精确槽位统计、续聊就绪等待（`GEMINI_APP_FOLLOWUP_READY_WAIT_SEC`）、新对话侧栏认领。Windows 单窗口/任务元数据模型下这些语义不适用或已由现有机制覆盖。
 
 ### 冷启动优化（v0.10.1）
 
@@ -322,7 +334,7 @@ Codex（`config.toml`）与 AGENTS 片段见 `examples/`。暴露 3 个工具，
 python tests/test_e2e.py
 ```
 
-用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 91 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误、MCP `initialize / tools/list / ping / dispatch / status / background`，以及 native 的 UIA 文本提取 / 任务模式（含原地续聊/新开对话两种）提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检与降级 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证。
+用本地 mock 页面（同时兼容两套 DOM）+ 无头 Chrome 跑 104 项断言：web 派发、Markdown 代码块提取、附件上传、续聊、超时部分落盘、未登录、参数错误（含 `NaN`/`Inf`）、MCP `initialize / tools/list / ping / dispatch / status / background` 与参数校验/路径遍历/重复任务标识拒绝、任务 ID UUID 格式与同秒唯一性，以及 native 的 UIA 文本提取 / 任务模式（含原地续聊/新开对话两种）提示词构造 / 模型别名与单选名字解析 / 账号隔离与 `resolve-mount` / 草稿备份 / 新子命令与 `--steer-file` 消费 / 质量门机检（含验证段精确解析、列表式验证）与降级 / 原子写无残留 / 自愈慢判定与开关 / `MAYBE_SENT` 跨调用防重派 / 退出码 16·17·19 单元测试（不需要 Gemini 应用）。native 真实链路（对话模式派发/追问、任务模式 + 已连接文件夹派发/追问、Gemini 自行写出 `result.md`、零弹窗纯后台、`--quality-gate` 自动追问通过、自愈重启）已在装有 Gemini 桌面应用的 Windows 机器上人工验证；v0.11.0 为跨平台加固同步，离线回归全部通过，未改动真机交互路径。
 
 ## 11. 文件清单
 

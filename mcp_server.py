@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import os
 import subprocess
 import sys
@@ -50,17 +51,18 @@ def _next_stamp() -> str:
     return f"{int(time.time())}-{os.getpid()}-{seq}-{uuid.uuid4().hex[:8]}"
 
 
-def _reap_detached_proc(proc: subprocess.Popen, out_path: Path | None = None) -> None:
+def _reap_detached_proc(proc: subprocess.Popen, *cleanup_paths: Path | None) -> None:
     try:
         proc.wait()
     except Exception:
         pass
     finally:
-        if out_path is not None:
-            try:
-                out_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        for path in cleanup_paths:
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _spawn_kwargs() -> dict:
@@ -72,7 +74,7 @@ def _spawn_kwargs() -> dict:
     return kw
 
 
-SERVER_INFO = {"name": "geminidock-win", "version": "0.10.1"}
+SERVER_INFO = {"name": "geminidock-win", "version": "0.11.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -148,7 +150,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "all": {"type": "boolean", "description": "是否包含全部历史任务（未传 task_id 时生效）", "default": False},
-                "task_id": {"type": "string", "description": "可选，指定任务 ID（如 20261229-093500）或 PID 查询单任务详情与 result.md"},
+                "task_id": {"type": "string", "description": "可选，指定任务 ID（如 20261229-093500-<UUID>）或 PID 查询单任务详情与 result.md"},
             },
         },
     },
@@ -167,6 +169,13 @@ def _cleanup_old_files(folder: Path, max_age_sec: float = BRIEF_TTL_SECONDS) -> 
             continue
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _read_json_safe(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -179,7 +188,7 @@ def _find_task_by_pid(pid: int) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
         return {}
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
         data = _read_json_safe(path)
         if data.get("pid") == pid:
             return data
@@ -190,7 +199,7 @@ def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not result_path:
         return ""
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
         data = _read_json_safe(path)
         if data.get("result_path") == result_path and data.get("conv_id"):
             return str(data["conv_id"])
@@ -201,8 +210,11 @@ def _read_text_safe(path_str: str) -> str:
     if not path_str:
         return ""
     p = Path(path_str)
-    if p.is_file():
-        return p.read_text(encoding="utf-8", errors="replace")
+    try:
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
     return ""
 
 
@@ -238,15 +250,36 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _parse_bool_arg(args: dict, key: str, default: bool = False) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if not low:
+            return default
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise ValueError(f"参数 {key} 必须是布尔值")
+
+
 def _resolve_timeout_minutes(args: dict) -> float:
     raw = args.get("timeout_min")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         raw = args.get("timeout")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return 15.0
+    if isinstance(raw, bool):
+        raise ValueError("timeout/timeout_min 必须是大于 0 的有限数字")
     val = float(raw)
-    if val <= 0:
-        raise ValueError("timeout/timeout_min 必须大于 0")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("timeout/timeout_min 必须是大于 0 的有限数字")
     return val
 
 
@@ -254,14 +287,42 @@ def _resolve_wait_seconds(args: dict) -> float:
     raw = args.get("wait_seconds")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return DEFAULT_WAIT_SECONDS
-    return float(raw)
+    if isinstance(raw, bool):
+        raise ValueError("wait_seconds 必须是非负有限数字")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0:
+        raise ValueError("wait_seconds 必须是非负有限数字")
+    return val
 
 
-def _require_str_arg(args: dict, key: str) -> str:
+def _require_str_arg(args: dict, key: str, *, forbid_leading_dash: bool = False) -> str:
     val = args.get(key)
     if not isinstance(val, str) or not val.strip():
         raise ValueError(f"缺少必填字符串参数: {key}")
+    if "\x00" in val:
+        raise ValueError(f"参数 {key} 包含非法空字节")
+    if forbid_leading_dash and val.strip().startswith("-"):
+        raise ValueError(f"参数 {key} 不能以 '-' 开头")
     return val
+
+
+def _optional_str_arg(args: dict, key: str, *, allow_int: bool = False, forbid_leading_dash: bool = False) -> str:
+    val = args.get(key)
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        raise ValueError(f"参数 {key} 类型无效")
+    if allow_int and isinstance(val, int):
+        s = str(val)
+    elif isinstance(val, str):
+        s = val.strip()
+    else:
+        raise ValueError(f"参数 {key} 必须是字符串")
+    if "\x00" in s:
+        raise ValueError(f"参数 {key} 包含非法空字节")
+    if forbid_leading_dash and s.startswith("-"):
+        raise ValueError(f"参数 {key} 不能以 '-' 开头")
+    return s
 
 
 def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Path, reason: str) -> dict:
@@ -309,15 +370,23 @@ def _run_dispatch(
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=out_file,
-            stderr=log_file,
-            text=True,
-            env=os.environ.copy(),
-            close_fds=True,
-            **_spawn_kwargs(),
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=out_file,
+                stderr=log_file,
+                text=True,
+                env=os.environ.copy(),
+                close_fds=True,
+                **_spawn_kwargs(),
+            )
+        except OSError as exc:
+            for tmp_p in (brief_path, out_path, log_path):
+                try:
+                    tmp_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {"isError": True, "content": [{"type": "text", "text": f"启动 {CLI_BIN} 失败: {exc}"}]}
     finally:
         out_file.close()
         log_file.close()
@@ -350,7 +419,7 @@ def _run_dispatch(
             rc = proc.poll()
 
     if rc is None:
-        threading.Thread(target=_reap_detached_proc, args=(proc, out_path), daemon=True).start()
+        threading.Thread(target=_reap_detached_proc, args=(proc, out_path, brief_path), daemon=True).start()
         reason = (
             "任务已转入后台执行，请勿重派；稍后调用 status(task_id=...) 或读取 result_path 验收。"
             if background
@@ -393,31 +462,52 @@ def _run_dispatch(
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
 
+def _is_within_dir(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().parent == root
+    except OSError:
+        return False
+
+
 def _find_task_by_id(tid: str) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not tid:
         return {}
-    exact = tasks_dir / f"{tid}.json"
-    if exact.is_file():
-        return _read_json_safe(exact)
-    for path in sorted(tasks_dir.glob(f"{tid}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    if "/" in tid or "\\" in tid or "\x00" in tid or ".." in tid or tid.startswith("."):
+        return {}
+    try:
+        tasks_root = tasks_dir.resolve()
+    except OSError:
+        return {}
+    # 扫描 tasks 目录并校验目录边界（防符号链接逃逸）；不按 mtime 猜测旧版重复 task_id 对应哪个项目。整数 PID 仍兼容旧调用。
+    records: list[dict] = []
+    for path in tasks_dir.glob("*.json"):
+        if not _is_within_dir(path, tasks_root):
+            continue
         data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid:
-            return data
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid or str(data.get("pid") or "") == tid:
-            return data
-    return {}
+        if data:
+            records.append(data)
+    matches = [d for d in records if str(d.get("task_id") or "") == tid]
+    if not matches and tid.isdecimal():
+        matches = [d for d in records if str(d.get("pid") or "") == tid]
+    if len(matches) > 1:
+        raise ValueError(
+            f"任务标识 {tid} 存在多个记录，无法安全选取；请核对 PID/目录："
+            + ", ".join(f"PID={d.get('pid')} dir={d.get('dir')}" for d in matches)
+        )
+    return matches[0] if matches else {}
 
 
 def _run_status(show_all: bool = False, task_id: str = "") -> dict:
     tid = (task_id or "").strip()
     if tid:
-        meta = _find_task_by_id(tid)
+        try:
+            meta = _find_task_by_id(tid)
+        except ValueError as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         if not meta:
             return {"isError": True, "content": [{"type": "text", "text": f"未找到任务记录：{tid}"}]}
-        status_val = str(meta.get("status") or "unknown")
+        status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
         error_val = str(meta.get("error") or "")
         pid_raw = meta.get("pid")
         try:
@@ -425,10 +515,14 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         except (TypeError, ValueError):
             pid_int = 0
         if status_val in ("queued", "dispatching", "running") and pid_int > 0 and not _pid_alive(pid_int):
-            refreshed = _find_task_by_id(tid)
+            # 进程可能刚好写完终态后退出：复读一次，避免把刚完成的任务误报为 exited
+            try:
+                refreshed = _find_task_by_id(tid)
+            except ValueError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             if refreshed:
                 meta = refreshed
-                status_val = str(meta.get("status") or "unknown")
+                status_val = str(meta.get("status") or meta.get("app_state") or "unknown")
                 error_val = str(meta.get("error") or "")
             if status_val in ("queued", "dispatching", "running"):
                 status_val = "exited"
@@ -451,17 +545,22 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [sys.executable, "-I", "-X", "utf8", str(CLI_BIN), "status"] + (["--all"] if show_all else [])
-    proc = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=os.environ.copy(),
-        close_fds=True,
-        timeout=20,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=os.environ.copy(),
+            close_fds=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return {"isError": True, "content": [{"type": "text", "text": "执行 status 超时 (>30s)"}]}
+    except OSError as exc:
+        return {"isError": True, "content": [{"type": "text", "text": f"启动 {CLI_BIN} status 失败: {exc}"}]}
     text = (proc.stdout or proc.stderr or "").strip()
     return {
         "isError": proc.returncode != 0,
@@ -469,13 +568,34 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
     }
 
 
-def handle_request(req: dict) -> dict | None:
-    method = req.get("method")
-    req_id = req.get("id")
-    params = req.get("params") or {}
+def _valid_rpc_id(raw_id) -> bool:
+    return isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
 
-    if method == "notifications/initialized" or req_id is None:
+
+def handle_request(req: dict) -> dict | None:
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: request must be a JSON object"}}
+
+    method = req.get("method")
+    has_id = "id" in req
+    req_id = req.get("id")
+    raw_params = req.get("params")
+
+    if not isinstance(method, str) or not method.strip():
+        safe_id = req_id if _valid_rpc_id(req_id) else None
+        return {"jsonrpc": "2.0", "id": safe_id, "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"}}
+
+    if method == "notifications/initialized" or not has_id:
         return None
+    if not _valid_rpc_id(req_id):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be a string or integer"}}
+
+    if raw_params is None:
+        params = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
     if method == "initialize":
         return {
@@ -503,27 +623,27 @@ def handle_request(req: dict) -> dict | None:
         try:
             if name == "dispatch":
                 res = _run_dispatch(
-                    _require_str_arg(args, "dir"),
+                    _require_str_arg(args, "dir", forbid_leading_dash=True),
                     _require_str_arg(args, "brief_text"),
                     _resolve_timeout_minutes(args),
-                    background=bool(args.get("background", False)),
+                    background=_parse_bool_arg(args, "background", False),
                     wait_seconds=_resolve_wait_seconds(args),
-                    model=str(args.get("model") or ""),
+                    model=_optional_str_arg(args, "model", forbid_leading_dash=True),
                 )
             elif name == "followup":
                 res = _run_dispatch(
-                    _require_str_arg(args, "dir"),
+                    _require_str_arg(args, "dir", forbid_leading_dash=True),
                     _require_str_arg(args, "text"),
                     _resolve_timeout_minutes(args),
-                    conv_id=_require_str_arg(args, "conv_id"),
-                    background=bool(args.get("background", False)),
+                    conv_id=_require_str_arg(args, "conv_id", forbid_leading_dash=True).strip(),
+                    background=_parse_bool_arg(args, "background", False),
                     wait_seconds=_resolve_wait_seconds(args),
-                    model=str(args.get("model") or ""),
+                    model=_optional_str_arg(args, "model", forbid_leading_dash=True),
                 )
             elif name == "status":
                 res = _run_status(
-                    bool(args.get("all", False)),
-                    task_id=str(args.get("task_id") or ""),
+                    _parse_bool_arg(args, "all", False),
+                    task_id=_optional_str_arg(args, "task_id", allow_int=True),
                 )
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
@@ -569,7 +689,11 @@ def main() -> int:
             except json.JSONDecodeError as exc:
                 _emit_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
                 continue
-            if req.get("method") == "tools/call":
+            if not isinstance(req, dict):
+                _emit_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: request must be a JSON object"}})
+                continue
+            method = req.get("method")
+            if method == "tools/call":
                 pool.submit(_dispatch_worker, req)
             else:
                 _dispatch_worker(req)

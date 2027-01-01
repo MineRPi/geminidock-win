@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import itertools
 import json
+import math
 import os
 import sys
 import time
@@ -32,7 +34,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-VERSION = "0.10.1-win"
+VERSION = "0.11.0-win"
 
 # --------------------------------------------------------------------------- #
 # 配置（均可用环境变量覆盖）
@@ -144,10 +146,33 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+_TMP_SEQ = itertools.count(1)
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录唯一临时文件 + os.replace 原子落盘；失败清理残留临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{next(_TMP_SEQ)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def save_json(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def fmt_duration(sec: float) -> str:
@@ -160,20 +185,18 @@ def fmt_duration(sec: float) -> str:
 
 
 def create_task_dir(project_dir: Path) -> tuple[str, Path]:
-    """原子创建 <项目>/.gemini-task/<task_id>/，避免同秒并发冲突。"""
+    """时间戳便于阅读，UUID 保证跨项目、进程和状态目录的全局唯一性。"""
     base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     task_root = project_dir / ".gemini-task"
     task_root.mkdir(parents=True, exist_ok=True)
-    candidate = base
-    idx = 1
     while True:
+        candidate = f"{base}-{uuid.uuid4().hex}"
         task_dir = task_root / candidate
         try:
             task_dir.mkdir(parents=False, exist_ok=False)
             return candidate, task_dir
         except FileExistsError:
-            candidate = f"{base}-{idx:02d}"
-            idx += 1
+            continue
 
 
 def check_result_done(result_path: Path) -> tuple[bool, str]:
@@ -262,6 +285,7 @@ def dispatch_lock(owner: str, timeout_sec: float, log=eprint):
     ensure_state_dirs()
     start = time.monotonic()
     notified = False
+    token = uuid.uuid4().hex
     while True:
         try:
             fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -292,13 +316,19 @@ def dispatch_lock(owner: str, timeout_sec: float, log=eprint):
             time.sleep(0.5)
             continue
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"pid": os.getpid(), "owner": owner, "task_id": owner, "since": time.time()}, fh)
+            json.dump({"pid": os.getpid(), "owner": owner, "task_id": owner, "since": time.time(), "token": token}, fh)
         break
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            LOCK_FILE.unlink()
+        # 仅释放本进程持有的锁，避免误删已被其它任务重新获取的新锁
+        try:
+            info = json.loads(LOCK_FILE.read_text(encoding="utf-8") or "{}")
+        except Exception:
+            info = {}
+        if info.get("pid") == os.getpid() and info.get("token") == token:
+            with contextlib.suppress(OSError):
+                LOCK_FILE.unlink()
 
 
 # --------------------------------------------------------------------------- #
@@ -579,8 +609,12 @@ def _run_quality_gate(gem, *, task_id, result_path: Path, brief_path: Path, proj
             gem.new_chat(timeout=min(30.0, q_timeout))
             gem.setup_task_chat(native_mount)
             if want_model:
-                with contextlib.suppress(Exception):
+                from gd_web import SendFailed
+
+                try:
                     gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
+                except PageNotReady as exc:
+                    raise SendFailed(f"切换模型失败（{want_model}）：{exc}") from exc
             qprompt = gq.build_quality_followup_prompt(project_dir, native_mount, task_id, issues, rounds)
             gem.ask_task(
                 qprompt,
@@ -710,8 +744,14 @@ def _run_native(task_id, prompt, attach, conv_id, timeout_sec, args, update, log
         model_label = ""
         if want_model:
             log_line(f"[{task_id}] 切换模型 → {want_model} …")
-            model_label = gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
-            update(model_label=model_label)
+            try:
+                model_label = gem.set_model(want_model, log=lambda m: log_line(f"[{task_id}] {m}"))
+            except PageNotReady as exc:
+                # 切换失败直接退出 14（SendFailed），不再按原模型误发
+                from gd_web import SendFailed
+
+                raise SendFailed(f"切换模型失败（{want_model}）：{exc}") from exc
+            update(model_label=model_label, model_tier=model_label, model_readable=bool(model_label))
 
         update(status="running", running_at=time.time(), ui="native-task" if native_task else "native")
         poll = max(0.3, float(args.poll or DEFAULT_POLL_SEC))
@@ -866,8 +906,12 @@ def cmd_run(args) -> int:
         return 2
 
     timeout_min = float(args.timeout) if args.timeout else DEFAULT_TIMEOUT_MIN
-    if timeout_min <= 0:
-        eprint("错误：--timeout 必须大于 0")
+    if not math.isfinite(timeout_min) or timeout_min <= 0:
+        eprint("错误：--timeout 必须是大于 0 的有限数字（单位：分钟）")
+        return 2
+    poll_sec_arg = float(args.poll) if args.poll is not None else DEFAULT_POLL_SEC
+    if not math.isfinite(poll_sec_arg) or poll_sec_arg <= 0:
+        eprint("错误：--poll 必须是大于 0 的有限数字（单位：秒）")
         return 2
     timeout_sec = timeout_min * 60.0
     attach = split_attachments(args.attach)
@@ -1008,7 +1052,7 @@ def cmd_run(args) -> int:
             if res.get("model_note"):
                 update(model_note=res["model_note"])
             if res.get("model_label"):
-                update(model_label=res["model_label"])
+                update(model_label=res["model_label"], model_tier=res["model_label"], model_readable=True)
             if res.get("conv_title"):
                 update(conv_title=res["conv_title"])
             log_line(f"[{task_id}] 完成，用时 {fmt_duration(elapsed)}，结果 {len(reply)} 字符 → {result_path}")
@@ -1069,7 +1113,7 @@ def _task_records() -> list[dict]:
         st = read_json(path)
         if st:
             st.setdefault("task_id", path.stem)
-            st["_mtime"] = path.stat().st_mtime
+            st["_mtime"] = _safe_mtime(path)
             records.append(st)
     records.sort(key=lambda s: s.get("_mtime", 0), reverse=True)
     return records
@@ -1657,23 +1701,25 @@ def cmd_pool_free(args) -> int:
     ]
     if not mounted:
         payload = {
-            "ok": False, "free_count": 0, "busy_count": 0, "total_for_mount": 0,
+            "ok": False, "free_count": 0, "busy_count": 0, "reserved_count": 0, "unusable_count": 0,
+            "total_for_mount": 0,
             "folder_mode": data.get("folder_mode", "unconnected"), "mount_dir": "",
             "target_dir": data.get("target_dir", ""), "free_conv_ids": [],
         }
-        print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False) else f"idle=0 total=0 mount=(未连接) target={payload['target_dir']}")
+        print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False) else f"idle=0 busy=0 reserved=0 unusable=0 total=0 mount=(未连接) target={payload['target_dir']}")
         return 1
     busy = 1 if running else 0
     free = 0 if running else 1
     payload = {
-        "ok": bool(free), "free_count": free, "busy_count": busy, "total_for_mount": 1,
+        "ok": bool(free), "free_count": free, "busy_count": busy, "reserved_count": 0, "unusable_count": 0,
+        "total_for_mount": 1,
         "folder_mode": data.get("folder_mode"), "mount_dir": data.get("mount_dir", ""),
         "target_dir": data.get("target_dir", ""), "free_conv_ids": ["single-slot"] if free else [],
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False))
     else:
-        print(f"idle={free} busy={busy} total=1 mount={payload['mount_dir']}")
+        print(f"idle={free} busy={busy} reserved=0 unusable=0 total=1 mount={payload['mount_dir']}")
     return 0 if free else 1
 
 

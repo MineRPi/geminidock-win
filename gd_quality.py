@@ -1,6 +1,6 @@
 """gd_quality.py — 交回自检（--quality-gate）：机检 result.md 的规范格式与验收标准，不达标时自动追问补全。
 
-对齐 macOS 原版 GeminiDock v1.4.0：
+对齐 macOS 原版 GeminiDock v1.5.0：
   · 启用条件：`--quality-gate`、环境变量 `GEMINI_APP_QUALITY_GATE` / `GEMINIDOCK_QUALITY_GATE` 为 1/0，
     或任务书里出现「状态: ok|partial|blocked」约定（自动启用）；
   · 机检内容：
@@ -96,11 +96,18 @@ def check_result_quality(result_path, brief_path, project_dir) -> tuple[bool, li
                 if not (pd / norm).exists():
                     issues.append(f"验收要求的文件不存在：{norm}")
             if re.search(r"(测试|单测|pytest|test|通过)", criteria, re.IGNORECASE):
+                ver_stop = (
+                    r"(?=^\s*(?:#{1,6}\s+|(?:[-*]\s*)?\*\*(?:结果|改动|验证|没做完|要我接手)(?:\*\*|\s*[:：]|\s*$)"
+                    r"|(?:[-*]\s*)?(?:结果|改动|没做完|要我接手)(?:\s*[:：]|\s*$))|\Z)"
+                )
                 ver_m = re.search(
-                    r"(?ms)^\s*(?:#{1,4}\s*|\*\*|[-*]\s*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)(?:^\s*(?:#{1,4}\s*|\*\*|[-*]\s*)?(?:没做完|要我接手)(?:\*\*|\s*[:：]|\s*$)|\Z)",
+                    r"(?ms)^\s*(?:#{1,6}\s+|\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)" + ver_stop,
+                    text,
+                ) or re.search(
+                    r"(?ms)^\s*[-*]\s*(?:\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)" + ver_stop,
                     text,
                 )
-                ver_body = ver_m.group(1) if ver_m else text
+                ver_body = ver_m.group(1) if ver_m else ""
                 if not re.search(r"\d+", ver_body):
                     issues.append("「验证」段缺少具体数字/命令验证证据")
     return len(issues) == 0, issues

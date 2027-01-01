@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -125,6 +126,7 @@ def main() -> int:
         check("剔除了'复制'按钮噪声", "复制" not in text, text)
         task_dir = result_path.parent
         task_id = task_dir.name
+        check("任务 ID 为 YYYYMMDD-HHMMSS-<UUID> 格式", bool(re.match(r"^\d{8}-\d{6}-[0-9a-f]{32}$", task_id)), task_id)
         check("brief/prompt 已归档", (task_dir / "brief.md").is_file() and (task_dir / "prompt.md").is_file())
         prompt_sent = (task_dir / "prompt.md").read_text(encoding="utf-8")
         check("提示词内联了任务书", "请写一个 hello world 的 Python 函数" in prompt_sent)
@@ -195,6 +197,10 @@ def main() -> int:
         check("目录不存在退出码 2", r.returncode == 2, f"rc={r.returncode}")
         r = run_cli(env, [])
         check("缺参数退出码 2", r.returncode == 2, f"rc={r.returncode}")
+        r = run_cli(env, ["--dir", str(project), "--brief", str(brief), "--timeout", "nan"])
+        check("--timeout NaN 退出码 2", r.returncode == 2 and "有限数字" in (r.stderr or ""), f"rc={r.returncode} {r.stderr[:120]}")
+        r = run_cli(env, ["--dir", str(project), "--brief", str(brief), "--poll", "inf"])
+        check("--poll inf 退出码 2", r.returncode == 2 and "有限数字" in (r.stderr or ""), f"rc={r.returncode} {r.stderr[:120]}")
 
         # ---------- 9. MCP stdio ----------
         print("\n[9] MCP stdio 协议")
@@ -260,6 +266,28 @@ def main() -> int:
             r7 = recv()
             st7 = r7.get("result", {}).get("content", [{}])[0].get("text", "")
             check("后台运行期间 status 立即响应", ("正在运行的任务" in st7 or "最近任务记录" in st7) and "任务记录" in st7, str(r7)[:200])
+        # MCP 参数校验 / 路径边界 / 重复任务标识拒绝盲猜
+        send({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(project), "brief_text": "x", "timeout_min": 0}}})
+        r8 = recv()
+        check("MCP 拒绝 timeout_min=0（-32602）", r8.get("error", {}).get("code") == -32602 and "有限数字" in r8.get("error", {}).get("message", ""), str(r8)[:200])
+        send({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": "-evil", "brief_text": "x"}}})
+        r9 = recv()
+        check("MCP 拦截以 '-' 开头的选项注入", r9.get("error", {}).get("code") == -32602 and "不能以 '-' 开头" in r9.get("error", {}).get("message", ""), str(r9)[:200])
+        send({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "status", "arguments": {"task_id": "../secret"}}})
+        r10 = recv()
+        s10 = r10.get("result", {}).get("content", [{}])[0].get("text", "")
+        check("MCP status 拦截路径遍历 task_id", r10.get("result", {}).get("isError") is True and "未找到任务记录" in s10, str(r10)[:200])
+        tasks_dir_mcp = tmp / "state" / "tasks"
+        for n in (1, 2):
+            (tasks_dir_mcp / f"dup-{n}.json").write_text(json.dumps({"task_id": "DUP-TID", "pid": 9000 + n, "dir": str(project)}), encoding="utf-8")
+        send({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "status", "arguments": {"task_id": "DUP-TID"}}})
+        r11 = recv()
+        s11 = r11.get("result", {}).get("content", [{}])[0].get("text", "")
+        check("MCP 重复 task_id 拒绝盲猜并提示", r11.get("result", {}).get("isError") is True and "无法安全选取" in s11, str(r11)[:200])
+        proc.stdin.write("[1, 2]\n")
+        proc.stdin.flush()
+        r12 = recv()
+        check("MCP 非对象 JSON 请求返回 -32600", r12.get("error", {}).get("code") == -32600, str(r12)[:200])
         proc.stdin.close()
         proc.wait(timeout=20)
 
@@ -415,6 +443,21 @@ def main() -> int:
                 (qproj / "out.txt").write_text("x", encoding="utf-8")
                 ok1, issues1 = gd_quality.check_result_quality(qresult, qbrief, qproj)
                 check("质量门：规范五段式+状态+验收文件齐备时通过", ok1 and not issues1, str(issues1))
+                qresult.write_text(
+                    "状态: ok\n\n## 结果\n写好了 123 行\n\n## 改动\n新增 out.txt\n\n"
+                    "## 验证\n无\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+                    encoding="utf-8",
+                )
+                ok_num, issues_num = gd_quality.check_result_quality(qresult, qbrief, qproj)
+                check("质量门：验证段缺数字不被其它章节数字误满足", (not ok_num) and any("验证" in i for i in issues_num), str(issues_num))
+                qresult.write_text(
+                    "状态: ok\n\n## 结果\n写好了 out.txt\n\n## 改动\n新增 out.txt\n\n"
+                    "## 验证\n- 验证: pytest 12 个用例通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+                    encoding="utf-8",
+                )
+                ok_list, issues_list = gd_quality.check_result_quality(qresult, qbrief, qproj)
+                check("质量门：支持列表式验证段", ok_list and not issues_list, str(issues_list))
+                qresult.write_text(good, encoding="utf-8")
                 qresult.write_text("只有一段普通回答\n\nDONE\n", encoding="utf-8")
                 ok2, issues2 = gd_quality.check_result_quality(qresult, qbrief, qproj)
                 check("质量门：缺首行状态与五段式章节时判不通过", (not ok2) and any("状态" in i for i in issues2) and any("五段式" in i for i in issues2), str(issues2))
@@ -477,6 +520,17 @@ def main() -> int:
                 gd_heal.record_metric("probe", 1.0, ok=True)
                 metrics = gd_heal.load_metrics(since_ts=0.0)
                 check("自愈：指标滚动文件可读且含 probe/dispatch", len(metrics) == 3 and {m.get("op") for m in metrics} == {"probe", "dispatch"}, str(len(metrics)))
+                gd_heal.save_health({"last_restart_ok": True})
+                hp = tmp_h / "state" / "app_health.json"
+                check("自愈：save_health 原子落盘且无 .tmp 残留", hp.is_file() and json.loads(hp.read_text(encoding="utf-8")).get("last_restart_ok") is True and not list((tmp_h / "state").glob("*.tmp")) and not list((tmp_h / "state").glob(".*.tmp")))
+                gd.save_json(tmp_h / "state" / "state_test.json", {"k": "值"})
+                sp = tmp_h / "state" / "state_test.json"
+                check("状态文件原子写：可读且无临时文件残留", json.loads(sp.read_text(encoding="utf-8")).get("k") == "值" and not list((tmp_h / "state").glob("*.tmp")) and not list((tmp_h / "state").glob(".*.tmp")))
+                id_proj = tmp_h / "id_proj"
+                id_proj.mkdir()
+                id1, _p1 = gd.create_task_dir(id_proj)
+                id2, _p2 = gd.create_task_dir(id_proj)
+                check("同秒连续创建任务目录 ID 唯一", id1 != id2 and bool(re.match(r"^\d{8}-\d{6}-[0-9a-f]{32}$", id1)) and bool(re.match(r"^\d{8}-\d{6}-[0-9a-f]{32}$", id2)), f"{id1} {id2}")
                 os.environ["GEMINI_APP_RUN_DISABLE_AUTO_RESTART"] = "1"
                 r_dis = gd_heal.maybe_auto_restart(trigger="test")
                 check("自愈：GEMINI_APP_RUN_DISABLE_AUTO_RESTART=1 关闭自动重启", r_dis.get("restarted") is False and r_dis.get("skipped") == "disabled", str(r_dis))

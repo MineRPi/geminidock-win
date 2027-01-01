@@ -27,6 +27,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import datetime
+import itertools
 import json
 import os
 import statistics
@@ -129,6 +130,24 @@ def fmt_duration(sec: float) -> str:
 # --------------------------------------------------------------------------- #
 
 
+_TMP_SEQ = itertools.count(1)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """唯一临时文件 + os.replace 原子落盘；失败清理残留临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{next(_TMP_SEQ)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def record_metric(op: str, duration_sec: float, ok: bool = True, timeout: bool = False, code: int = 0) -> None:
     """追加一条 probe / dispatch 指标到滚动文件 native_metrics.jsonl。"""
     if op not in ("probe", "dispatch"):
@@ -149,9 +168,7 @@ def record_metric(op: str, duration_sec: float, ok: bool = True, timeout: bool =
         lines = p.read_text(encoding="utf-8").splitlines()
         if len(lines) > MAX_METRICS_LINES:
             kept = "\n".join(lines[-KEEP_METRICS_LINES:]) + "\n"
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(kept, encoding="utf-8")
-            tmp.replace(p)
+            _atomic_write_text(p, kept)
     except OSError:
         pass
 
@@ -195,11 +212,7 @@ def load_health() -> dict:
 
 def save_health(state: dict) -> None:
     try:
-        p = health_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        _atomic_write_text(health_path(), json.dumps(state, ensure_ascii=False, indent=2))
     except OSError:
         pass
 

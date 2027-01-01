@@ -1,8 +1,8 @@
-# 覆盖验证报告：Windows 版 vs 原版 GeminiDock v1.4.0
+# 覆盖验证报告：Windows 版 vs 原版 GeminiDock v1.5.0
 
-- 验证日期：2026-12-31（v0.10.1 冷启动优化）
-- 被检对象：`geminidock-win` v0.10.1（已提交见 git 记录）
-- 对照基准：`hejingzhouai/geminidock` `main`（README / docs/reference / CHANGELOG / skills / MAIN-USE / AGENTS-snippet / CLI 与 MCP 源码）
+- 验证日期：2027-01-01（v0.11.0 同步上游 v1.5.0 加固）
+- 被检对象：`geminidock-win` v0.11.0（已提交见 git 记录）
+- 对照基准：`hejingzhouai/geminidock` `v1.5.0` / `main`（commit `e329fefe`，对照 v1.4.0..v1.5.0 全部变更）
 
 ## 一、总体结论
 
@@ -21,11 +21,17 @@
 - **v0.10.0 新补齐**：
   - **任务模式追问原地续聊**：先校验上一轮任务指纹（必要时按记录标题切回原对话）、确认仍在任务模式、必要时重新附加已连接文件夹，然后**在同一对话**发送新一轮任务书（措辞改为「沿用本对话上下文」并指向上一轮 `result.md`）；任一条件不满足自动回退为新开任务对话 + 上轮 `result.md`；元数据记录 `followup_inplace`。
   - **`connect-folder` 自动连接**：自动点开任务模式的文件夹菜单 →「添加新文件夹」→ 系统「选择文件夹」对话框（Alt+D 地址栏导航到目标目录 → 点「选择文件夹」）→ 等 `connected_folders.json` 登记；失败关闭残留对话框并回退手动授权步骤（退出码 13）。
+- **v0.11.0 新补齐（同步上游 v1.5.0 跨平台修复）**：
+  - 任务 ID 升级为 `YYYYMMDD-HHMMSS-<UUID>`，跨项目同秒派发不碰撞；MCP `status(task_id)` 防路径遍历/符号链接逃逸、重复标识拒绝盲猜。
+  - MCP JSON-RPC/参数/布尔/有限数值校验、`-` 开头选项注入拦截、后台临时文件与子进程异常清理、`status` 30s 超时。
+  - `--quality-gate` 严格解析「验证」章节（不被其它章节数字误满足，支持列表式验证段）。
+  - 任务/自愈状态文件原子写（唯一临时文件 + 清理残留）；派发锁按 token 只释放自己持有的锁；`--timeout/--poll` 拒绝 NaN/Inf；模型切换失败退出 14 不误发；`pool-free` 增加 reserved/unusable 计数。
+  - 跳过 macOS/扩展专属：`ax_helper.swift`/AX 锁屏唤醒与 IME 诊断、`install.sh/uninstall.sh/setup-*.sh`（swiftc SDK 回退）、Colab MCP Bridge、`desktop-commander`，以及多槽复用池/续聊就绪等待/侧栏认领等单窗口模型不适用的逻辑。
 - **仍无法/未覆盖（1 项）**：可选 Colab GPU / desktop-commander 扩展。
 - **部分覆盖（2 项）**：会话复用池（Windows 单窗口模型，单槽就绪语义）、四重防串话（有锁/忙碌/草稿/指纹/隔离声明/多账号隔离，但无侧栏会话池校验）。
 
 覆盖统计（按原版能力 26 项，另 1 项为 Windows 版额外能力）：
-**✅ 23 项 · ⚠️ 2 项 · ❌ 1 项**（v0.5.2 时为 10 / 6 / 10 → v0.6.0 15 / 7 / 4 → v0.7.0 16 / 7 / 3 → v0.8.0 17 / 7 / 2 → v0.9.0 21 / 4 / 1 → v0.10.0 23 / 2 / 1）。
+**✅ 23 项 · ⚠️ 2 项 · ❌ 1 项**（v0.5.2 时为 10 / 6 / 10 → v0.6.0 15 / 7 / 4 → v0.7.0 16 / 7 / 3 → v0.8.0 17 / 7 / 2 → v0.9.0 21 / 4 / 1 → v0.10.0 23 / 2 / 1 → v0.11.0 23 / 2 / 1）。
 
 ---
 
@@ -42,7 +48,7 @@
 | 3 | native 任务模式 + 已连接文件夹 | `AXUIElement` + `Gemini.app` | UIA + Windows `Gemini.exe` 1.29.3；17:49 实测 55s：改 `calc.py` 的 `add()` 为 `a+b`、新建 `verify_out.txt`、执行 `python` 命令输出 `5`、写 `result.md`（末行 `DONE`） | ✅ |
 | 4 | native 对话模式 | 原版无（仅任务模式） | 支持：任务书内联、UIA 提取回答后宿主写 `result.md`；`--model neon` 派发 190s 成功 | ✅ |
 | 5 | 同会话追问 `--conv-id` | 原任务对话里续聊 | **v0.10.0 原地续聊**：任务模式追问先在同一对话继续（校验任务指纹 / 必要时按标题切回；确认任务模式；必要时重新附加文件夹；提示词沿用对话上下文并指向上轮 `result.md`）；校验或附加失败自动回退「新开任务对话 + 上轮 `result.md`」。真机验证：任务完成后同对话仍保持任务模式与文件夹附加，同对话追问 `list_dir` 调用成功、`write` 写 `result.md`+`DONE`；CLI `--conv-id` 追问日志确认走原地续聊（当时 Google 侧策略拒绝 `view_file` 读取，属外部限制） | ✅ |
-| 6 | MCP 工具 `dispatch/followup/status` 及参数、返回结构 | `mcp_server.py` | 三工具名、必填项、返回字段对齐；native stdio 实测：`dispatch(wait_seconds=2)` 2.1s 返回 `running`，运行中 `ping`/`status` 0.00s，轮询到 `completed`，`mcp_out.txt=MCP_NATIVE_OK` | ✅ |
+| 6 | MCP 工具 `dispatch/followup/status` 及参数、返回结构 | `mcp_server.py` | 三工具名、必填项、返回字段对齐；v0.11.0 补齐 JSON-RPC/参数/布尔/有限数值校验、`-` 选项注入拦截、`status(task_id)` 目录边界与重复标识拒绝；native stdio 实测：`dispatch(wait_seconds=2)` 2.1s 返回 `running`，运行中 `ping`/`status` 0.00s，轮询到 `completed`，`mcp_out.txt=MCP_NATIVE_OK` | ✅ |
 | 7 | MCP 并发非阻塞 / `background` / `timeout_min` / 超时转 `running` | 工作线程池 | 已实现，mock 断言覆盖 | ✅ |
 | 8 | 模型切换 `--model` / MCP `model` / 默认模型 | 菜单栏 Next Model | UIA 展开「模式选择器」→ `SelectionItem.Select()`；`自动 → Neon` 派发成功、`model_label=Neon`；任务模式只有 Helium/Neon/Carbon（无自动）；对话模式「思考等级」子菜单未支持 | ✅（有差异） |
 | 9 | 状态观测 `status [--all] [--json]` / `check` / `version` | 有，另有更多 | `status` 运行中/历史/JSON；`check` 双后端；额外 `models` / `login` / `close` | ✅ |
@@ -59,7 +65,7 @@
 | 15 | 草稿保护与备份 | 检测草稿；强制重启前 `0600` 备份 | 检测草稿直接中止并**自动备份到 `<状态目录>\draft-backups\draft-backup-*.txt`**（尽量 `0600`）；无重启流程所以不发生重启前备份 | ✅ |
 | 16 | 防重复发送 `MAYBE_SENT` | 发送未确认标 `MAYBE_SENT` 不重派 | 送达判据为「对话文本变长」+ 30s 探测；**输入框仍是原草稿时才算未发送并可安全重试**（Invoke ↔ PostMessage 后台点击，最多 3 次）；已按发送但未确认 → `MAYBE_SENT`（退出 14、元数据 `maybe_sent: true`），且在同目录写防重派拦截标记，**跨调用**再次派发直接 14 拒绝，`dismiss-maybe-sent` 清除或原任务已完成自动解除。真机实测验证了草稿停留时重试成功、拦截/清除可用 | ✅ |
 | 17 | 长任务自愈（20h 重启、崩溃重启、客户端关闭即中止、保持唤醒） | 有 | **v0.9.0 已实现并实测**：健康指标 `native_metrics.jsonl` + `app_health.json` + `alerts.jsonl`；慢/卡判定（5 次 probe 中位数 >15s 或连续 2 次发送超时）→ 备份草稿后自动重启 `Gemini.exe`（WM_CLOSE → 兜底 taskkill → 重启 → 探活 → 最小化并还原前台）；运行 ≥20h 且无运行中任务/无草稿 → 派发前主动预防重启；重启冷却 1800s；重启后清理应用恢复的残留草稿（先备份）；等待期间 `SetThreadExecutionState` 防休眠；应用被关闭/崩溃 1.5s 内以 11 中止；任务提前停顿自动续跑 1 次（再停 16）、「需要注意」超时 17、会话失联 19。说明：不支持任务进行中的盘中重启（应用关闭/崩溃即中止，不强行重新拉起） | ✅ |
-| 18 | `--steer-file` 中途插话、`--quality-gate` 自检追问 | 有 | **`--steer-file` 已实现并实测**（中途插话/确认框）；**`--quality-gate` v0.9.0 已实现并真机实测**：机检首行状态、五段式章节（结果/改动/验证/没做完/要我接手）、验收文件存在性、验证数字证据；不达标追问最多 2 轮（任务模式新任务对话改 `result.md`，对话模式同会话重发完整回答），仍不达标降级 `状态: partial` 并追加未过项说明；支持 `--quality-gate` / `GEMINI_APP_QUALITY_GATE` / 任务书 `状态: ok|partial|blocked` 启用，元数据记录 `quality_*` 字段；web 后端提示忽略 | ✅ |
+| 18 | `--steer-file` 中途插话、`--quality-gate` 自检追问 | 有 | **`--steer-file` 已实现并实测**（中途插话/确认框）；**`--quality-gate` v0.9.0 已实现并真机实测**：机检首行状态、五段式章节（结果/改动/验证/没做完/要我接手）、验收文件存在性、验证数字证据（v0.11.0 起严格只读「验证」章节并支持列表式）；不达标追问最多 2 轮（任务模式新任务对话改 `result.md`，对话模式同会话重发完整回答），仍不达标降级 `状态: partial` 并追加未过项说明；支持 `--quality-gate` / `GEMINI_APP_QUALITY_GATE` / 任务书 `状态: ok|partial|blocked` 启用，元数据记录 `quality_*` 字段；web 后端提示忽略 | ✅ |
 | 19 | `--conv-title` / `--line` / `--app-tag` / `rename-conv` | 侧栏标题与元数据 | `--conv-title` 任务完成后**真实重命名**对话（v0.8.0 起走右上角「对话操作菜单 → 重命名」对话框、全程后台；实测 `GDWin 后台派发测试`）；`rename-conv` 用记录的原标题或最近任务定位并改名；`--line` / `--app-tag` 仅写入元数据 | ✅ |
 | 20 | 多账号隔离（`account_config`、`GEMINI_APP_RUN_USER_ALIAS`） | 有 | 已实现：`account_alias()` 清理控制字符（实测 `user1\x10\x02` → `user1`）；`connected_mounts()` 按激活账号严格过滤（无记录返回空，不串读其他账号）；支持 `GEMINI_APP_RUN_USER_ALIAS` / `GEMINIDOCK_USER_ALIAS` 覆盖；无配置时回退全部账号 | ✅ |
 | 21 | 退出码体系 | 0/2/10/11/12/13/14/15/16/17/18/19/124/130 | 已有 0/2/11/12/13/14/16/17/18/19/124/130；10/15 为 macOS 辅助功能权限/编译专属，不适用于 Windows。16（停顿/续跑耗尽）、17（等人工确认超时）、19（会话失联）v0.9.0 已补齐（单测覆盖，真实触发依赖特定卡顿/确认卡片场景） | ✅（Windows 适配） |
@@ -77,7 +83,19 @@
 
 ---
 
-## 三、实测证据（2026-12-29 / 2026-12-30 / 2026-12-31）
+## 三、实测证据（2026-12-29 / 2026-12-30 / 2026-12-31 / 2027-01-01）
+
+### v0.11.0 同步上游 v1.5.0（2027-01-01）
+
+- **上游范围**：`hejingzhouai/geminidock` v1.4.0（`342a39b2`）→ v1.5.0（`e329fefe`），23 个提交、18 个文件变更，发布说明含 9 个社区修复 PR（#23–#27、#29–#31、#36）。
+- **已移植到 Windows**：
+  - `geminidock.py`：任务 ID 改为 `YYYYMMDD-HHMMSS-<UUID>`；`_atomic_write_text`（唯一临时文件 + `os.replace` + 失败清理）用于 `save_json`；`dispatch_lock` 写入并校验唯一 token，只释放自己持有的锁；`--timeout` / `--poll` 拒绝 NaN/Inf；native 模型切换失败映射为退出码 14 不再误发；任务元数据新增 `model_tier` / `model_readable`；`pool-free` 增加 `reserved_count` / `unusable_count`（单窗口恒 0）；任务/目录 mtime 读取容错。
+  - `mcp_server.py`：完整对齐上游 #26/#36 边界加固——非对象 JSON 请求 -32600、方法/id/params/arguments 严格校验、布尔与有限数值参数校验、必填/可选字符串参数与空字节/`-` 前缀拦截、`timeout_min<=0` 拒绝、`status(task_id)` 目录边界校验（防路径遍历与符号链接逃逸）、重复 `task_id`/PID 拒绝盲猜、`_run_dispatch` 启动失败清理临时文件并返回错误、后台脱离进程同时清理 brief/out 临时文件、`status` 子进程 30s 超时与 OSError 处理、`status` 复读进程退出竞态。
+  - `gd_quality.py`：验证段改为严格限定在「验证」章节内提取，支持标题/粗体/列表式写法，遇到下一章节标题停止；其它章节数字不再误满足验证证据要求。
+  - `gd_heal.py`：指标滚动裁剪与 `app_health.json` 改用原子写（唯一临时文件 + 清理残留）。
+- **跳过项（macOS / 外部扩展 / 架构不适用）**：`ax_helper.swift`（AX 精确模型名/锁屏唤醒/IOPMAssertion 保活/JSON NaN 清洗）、`install.sh`/`uninstall.sh`/`setup-*.sh`（swiftc SDK 回退、macOS 危险目录保护、desktop-commander/TOML 配置处理）、`colab_mcp_bridge.py`、`run_status.py`（Windows 无此独立宿主脚本）；多槽会话复用池 `pool_availability`/`pool-status`/`pool-free` 精确槽位统计、续聊就绪等待（`GEMINI_APP_FOLLOWUP_READY_WAIT_SEC`）、新对话侧栏认领与 pinned 聊天扫描（Windows 单窗口 + 任务元数据模型无此机制）。
+- **离线回归**：`python tests/test_e2e.py` → **104 项断言全部通过**（原 91 项 + 新增 13 项：任务 ID 格式/同秒唯一、NaN/Inf 参数拒绝、MCP 数值/选项注入/路径遍历/重复标识/非对象请求 5 项、验证段精确解析 2 项、原子写无残留 2 项）。
+- **真机**：本次为跨平台逻辑与参数校验加固，未改动 UIA / 窗口 / 发送主链路，未新增真机测试；Gemini 应用状态未触碰。
 
 ### v0.10.1 冷启动优化（2026-12-31 晚）
 
